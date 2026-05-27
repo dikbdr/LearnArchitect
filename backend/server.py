@@ -199,6 +199,11 @@ class VideoGenIn(BaseModel):
     voice: Optional[str] = "alloy"
 
 
+class MockQuestionsIn(BaseModel):
+    type: str  # "interview" | "exam"
+    model: str = "gpt-5.2"
+
+
 # ==========================================================
 # AUTH ROUTES
 # ==========================================================
@@ -503,6 +508,116 @@ async def generate_project_solution(payload: ProjectSolutionIn, user: dict = Dep
         {"$set": {f"project_solutions.{key}": sol}},
     )
     return sol
+
+
+# ==========================================================
+# MOCK INTERVIEW / EXAM QUESTIONS — unlocked at 80% completion
+# ==========================================================
+SYS_INTERVIEW = """You are an expert technical interviewer.
+Generate 10 realistic INTERVIEW questions for the given TOPIC and LEVEL.
+Mix question types: ~60% technical/conceptual, ~25% practical/scenario, ~15% behavioral situated in the topic context.
+Return STRICT JSON only:
+{
+  "questions": [
+    {
+      "q": "interview question text",
+      "category": "Technical|Scenario|Behavioral",
+      "difficulty": "Easy|Medium|Hard",
+      "answer": "a complete, structured model answer (3-6 sentences). Include real-world reasoning.",
+      "tips": "1 sentence interview tip — what the interviewer is really looking for"
+    }
+  ]
+}
+Output ONLY JSON, exactly 10 questions, progressively harder.
+"""
+
+SYS_EXAM = """You are a university exam-setter.
+Generate 10 EXAM questions for the given TOPIC and LEVEL.
+Mix: ~30% short-answer, ~40% explain/define, ~20% problem-solving, ~10% compare/contrast.
+Return STRICT JSON only:
+{
+  "questions": [
+    {
+      "q": "exam question text",
+      "marks": 5,
+      "difficulty": "Easy|Medium|Hard",
+      "answer": "a complete model answer (4-8 sentences), structured like a marker's expected response. Include key terms.",
+      "rubric": "1 sentence describing what earns full marks"
+    }
+  ]
+}
+Output ONLY JSON, exactly 10 questions, varied difficulty.
+"""
+
+
+def _completion_pct(p: dict) -> float:
+    modules = (p.get("content") or {}).get("modules") or []
+    total = sum(len(m.get("lessons", []) or []) for m in modules)
+    if total == 0:
+        return 0.0
+    done = len(p.get("completed_lessons") or [])
+    return done / total
+
+
+@api_router.get("/paths/{path_id}/mock-questions")
+async def get_mock_questions(path_id: str, type: str, user: dict = Depends(get_current_user)):
+    if type not in ("interview", "exam"):
+        raise HTTPException(400, "type must be 'interview' or 'exam'")
+    p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Path not found")
+    pct = _completion_pct(p)
+    key = "interview_questions" if type == "interview" else "exam_questions"
+    return {
+        "unlocked": pct >= 0.8,
+        "completion_pct": round(pct * 100),
+        "type": type,
+        "questions": p.get(key) if pct >= 0.8 else None,
+    }
+
+
+@api_router.post("/paths/{path_id}/mock-questions/generate")
+async def generate_mock_questions(path_id: str, payload: MockQuestionsIn, user: dict = Depends(get_current_user)):
+    if payload.type not in ("interview", "exam"):
+        raise HTTPException(400, "type must be 'interview' or 'exam'")
+
+    p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Path not found")
+
+    pct = _completion_pct(p)
+    if pct < 0.8:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Locked. Complete at least 80% of the path to unlock {payload.type} questions. Currently at {round(pct*100)}%.",
+        )
+
+    key = "interview_questions" if payload.type == "interview" else "exam_questions"
+    cached = p.get(key)
+    if cached:
+        return {"unlocked": True, "completion_pct": round(pct * 100), "type": payload.type, "questions": cached}
+
+    sys_msg = SYS_INTERVIEW if payload.type == "interview" else SYS_EXAM
+    provider, model_id = model_for(payload.model)
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"{payload.type}-{uuid.uuid4()}",
+        system_message=sys_msg,
+    ).with_model(provider, model_id)
+    prompt = f"TOPIC: {p['topic']}\nLEVEL: {p['level']}\nGenerate the JSON now."
+    try:
+        raw = await chat.send_message(UserMessage(text=prompt))
+        data = extract_json(raw)
+    except Exception as e:
+        logger.exception("%s questions generation failed", payload.type)
+        raise HTTPException(502, f"Generation failed: {e}")
+
+    questions = data.get("questions", [])
+    await db.learning_paths.update_one(
+        {"id": path_id, "user_id": user["id"]},
+        {"$set": {key: questions, f"{key}_generated_at": datetime.now(timezone.utc).isoformat()}},
+    )
+    return {"unlocked": True, "completion_pct": round(pct * 100), "type": payload.type, "questions": questions}
 
 
 # ==========================================================

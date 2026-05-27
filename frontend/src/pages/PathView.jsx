@@ -296,6 +296,12 @@ export default function PathView() {
             <Sparkles className="w-4 h-4" /> Take quiz
           </Link>
         </div>
+
+        {/* Mock Questions (Interview + Exam) — locked until 80% completion */}
+        <div className="mt-14">
+          <MockQuestions pathId={path.id} model={path.model} completionPct={pct} />
+        </div>
+
       </main>
       <Footer />
       <ProjectSolutionModal
