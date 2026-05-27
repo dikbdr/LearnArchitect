@@ -26,10 +26,8 @@ export default function PathView() {
   const exportFullPdf = async () => {
     setExporting(true);
     try {
-      const token = localStorage.getItem("auth_token");
       const res = await fetch(`${API}/paths/${id}/export/pdf`, {
         credentials: "include",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
@@ -43,6 +41,7 @@ export default function PathView() {
       window.URL.revokeObjectURL(url);
       toast.success("Full path PDF downloaded");
     } catch (e) {
+      console.warn("Export full PDF failed", e);
       toast.error("Export failed");
     } finally {
       setExporting(false);

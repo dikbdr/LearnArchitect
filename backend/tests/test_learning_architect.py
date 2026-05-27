@@ -13,13 +13,15 @@ import requests
 BASE_URL = os.environ.get("REACT_APP_BACKEND_URL", "https://mastery-path-17.preview.emergentagent.com").rstrip("/")
 API = f"{BASE_URL}/api"
 
-ADMIN_EMAIL = "admin@learn.ai"
-ADMIN_PASSWORD = "admin123"
+# Local-only test credentials — sourced from env to keep secrets out of source.
+# Defaults match /app/memory/test_credentials.md (sandbox / non-production).
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@learn.ai")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 
 # Shared in-test state
 TS = int(time.time())
-NEW_USER_EMAIL = f"test+{TS}@learn.ai"
-NEW_USER_PASSWORD = "test123"
+NEW_USER_EMAIL = os.environ.get("TEST_USER_EMAIL", f"test+{TS}@learn.ai")
+NEW_USER_PASSWORD = os.environ.get("TEST_USER_PASSWORD", "test123")
 
 
 # ---------- Fixtures ----------

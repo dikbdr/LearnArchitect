@@ -6,7 +6,6 @@ load_dotenv(ROOT_DIR / ".env")
 
 import os
 import json
-import base64
 import logging
 import uuid
 import asyncio
@@ -16,9 +15,8 @@ import jwt
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Any, Dict
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Form
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr
@@ -1321,7 +1319,6 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    global _scheduler
     if _scheduler:
         try:
             _scheduler.shutdown(wait=False)

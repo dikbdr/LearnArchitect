@@ -3,7 +3,7 @@ import io
 from datetime import datetime, timezone
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.colors import HexColor, black
+from reportlab.lib.colors import HexColor
 from reportlab.lib.units import inch
 from reportlab.lib.enums import TA_LEFT
 from reportlab.platypus import (

@@ -31,7 +31,7 @@ export default function Checkout() {
           try {
             const { data: u } = await api.get("/auth/me");
             setUser(u);
-          } catch { /* ignore */ }
+          } catch (err) { console.warn("Refresh user after payment failed", err); }
           if (pollRef.current) clearInterval(pollRef.current);
         } else if (data.status === "expired" || attemptsRef.current >= 10) {
           setStatus("failed");

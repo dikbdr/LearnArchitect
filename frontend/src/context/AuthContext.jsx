@@ -22,21 +22,18 @@ export function AuthProvider({ children }) {
 
   const login = async (email, password) => {
     const { data } = await api.post("/auth/login", { email, password });
-    if (data.token) localStorage.setItem("auth_token", data.token);
     setUser(data);
     return data;
   };
 
   const register = async (name, email, password) => {
     const { data } = await api.post("/auth/register", { name, email, password });
-    if (data.token) localStorage.setItem("auth_token", data.token);
     setUser(data);
     return data;
   };
 
   const logout = async () => {
-    try { await api.post("/auth/logout"); } catch { /* ignore */ }
-    localStorage.removeItem("auth_token");
+    try { await api.post("/auth/logout"); } catch (err) { console.warn("Logout request failed", err); }
     setUser(false);
   };
 

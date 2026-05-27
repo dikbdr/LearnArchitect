@@ -57,9 +57,11 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
             if (entry.revealed) newRevealed[`${type}-${idx}`] = true;
           });
           setRevealed((r) => ({ ...r, ...newRevealed }));
-        } catch { /* ignore */ }
+        } catch (err) { console.warn("Fetch mock progress failed", err); }
       }
-    } catch { /* ignore */ } finally {
+    } catch (err) {
+      console.warn("Fetch mock questions failed", err);
+    } finally {
       setLoading((s) => ({ ...s, [type]: false }));
     }
   };
@@ -127,12 +129,8 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
   const downloadPdf = async () => {
     setDownloading(true);
     try {
-      const token = localStorage.getItem("auth_token");
       const url = `${API}/paths/${pathId}/mock-questions/download?type=${active}`;
-      const res = await fetch(url, {
-        credentials: "include",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const res = await fetch(url, { credentials: "include" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const objUrl = window.URL.createObjectURL(blob);
@@ -144,7 +142,8 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
       a.remove();
       window.URL.revokeObjectURL(objUrl);
       toast.success("PDF downloaded");
-    } catch {
+    } catch (err) {
+      console.warn("PDF download failed", err);
       toast.error("Download failed");
     } finally {
       setDownloading(false);
@@ -296,7 +295,7 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
               <div className="space-y-3" data-testid={`${active}-questions-list`}>
                 {questions.map((q, i) => (
                   <QuestionCard
-                    key={i}
+                    key={`${active}-${i}-${(q.q || "").slice(0, 24)}`}
                     type={active}
                     index={i}
                     q={q}
