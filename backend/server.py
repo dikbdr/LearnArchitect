@@ -32,6 +32,7 @@ from emergentintegrations.payments.stripe.checkout import (
 )
 
 import emails_svc
+import pdf_svc
 
 # -------- Setup --------
 mongo_url = os.environ["MONGO_URL"]
@@ -202,6 +203,18 @@ class VideoGenIn(BaseModel):
 class MockQuestionsIn(BaseModel):
     type: str  # "interview" | "exam"
     model: str = "gpt-5.2"
+
+
+class TrackMockIn(BaseModel):
+    type: str
+    question_index: int
+    revealed: Optional[bool] = None
+    practiced: Optional[bool] = None
+    time_seconds: Optional[int] = None
+
+
+class EmailMockPdfIn(BaseModel):
+    type: str
 
 
 # ==========================================================
@@ -618,6 +631,126 @@ async def generate_mock_questions(path_id: str, payload: MockQuestionsIn, user: 
         {"$set": {key: questions, f"{key}_generated_at": datetime.now(timezone.utc).isoformat()}},
     )
     return {"unlocked": True, "completion_pct": round(pct * 100), "type": payload.type, "questions": questions}
+
+
+@api_router.get("/paths/{path_id}/mock-questions/progress")
+async def get_mock_progress(path_id: str, type: str, user: dict = Depends(get_current_user)):
+    if type not in ("interview", "exam"):
+        raise HTTPException(400, "type must be 'interview' or 'exam'")
+    p = await db.learning_paths.find_one(
+        {"id": path_id, "user_id": user["id"]},
+        {"_id": 0, "id": 1, "mock_progress": 1},
+    )
+    if p is None:
+        raise HTTPException(404, "Path not found")
+    progress = (p.get("mock_progress") or {}).get(type) or {}
+    # Aggregate stats
+    revealed_count = sum(1 for v in progress.values() if v.get("revealed"))
+    practiced_count = sum(1 for v in progress.values() if v.get("practiced"))
+    total_time = sum(int(v.get("time_seconds") or 0) for v in progress.values())
+    return {
+        "type": type,
+        "per_question": progress,
+        "stats": {
+            "revealed": revealed_count,
+            "practiced": practiced_count,
+            "total_time_seconds": total_time,
+        },
+    }
+
+
+@api_router.post("/paths/{path_id}/mock-questions/track")
+async def track_mock(path_id: str, payload: TrackMockIn, user: dict = Depends(get_current_user)):
+    if payload.type not in ("interview", "exam"):
+        raise HTTPException(400, "type must be 'interview' or 'exam'")
+
+    p = await db.learning_paths.find_one(
+        {"id": path_id, "user_id": user["id"]},
+        {"_id": 0, "id": 1, "mock_progress": 1},
+    )
+    if p is None:
+        raise HTTPException(404, "Path not found")
+
+    current = (p.get("mock_progress") or {}).get(payload.type) or {}
+    key = str(payload.question_index)
+    entry = dict(current.get(key) or {})
+
+    if payload.revealed is not None:
+        entry["revealed"] = bool(payload.revealed)
+    if payload.practiced is not None:
+        entry["practiced"] = bool(payload.practiced)
+    if payload.time_seconds is not None:
+        # accumulate time spent
+        entry["time_seconds"] = int(entry.get("time_seconds") or 0) + max(0, int(payload.time_seconds))
+    entry["last_updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    await db.learning_paths.update_one(
+        {"id": path_id, "user_id": user["id"]},
+        {"$set": {f"mock_progress.{payload.type}.{key}": entry}},
+    )
+    return {"ok": True, "entry": entry}
+
+
+@api_router.post("/paths/{path_id}/mock-questions/email-pdf")
+async def email_mock_pdf(path_id: str, payload: EmailMockPdfIn, user: dict = Depends(get_current_user)):
+    if payload.type not in ("interview", "exam"):
+        raise HTTPException(400, "type must be 'interview' or 'exam'")
+    p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Path not found")
+
+    key = "interview_questions" if payload.type == "interview" else "exam_questions"
+    questions = p.get(key)
+    if not questions:
+        raise HTTPException(400, "Generate the questions first")
+
+    pct = _completion_pct(p)
+    if pct < 0.8:
+        raise HTTPException(403, f"Locked. Complete at least 80% of the path. Currently {round(pct*100)}%.")
+
+    try:
+        pdf_bytes = pdf_svc.render_questions_pdf(p["topic"], p["level"], payload.type, questions)
+    except Exception as e:
+        logger.exception("PDF render failed")
+        raise HTTPException(500, f"PDF generation failed: {e}")
+
+    # Send email (best-effort) — note: in sandbox Resend, only verified addresses receive
+    result = await emails_svc.send_mock_pdf(user["email"], user["name"], p["topic"], payload.type, pdf_bytes)
+
+    return {
+        "ok": True,
+        "sent": bool(result),
+        "to": user["email"],
+        "size_bytes": len(pdf_bytes),
+    }
+
+
+@api_router.get("/paths/{path_id}/mock-questions/download")
+async def download_mock_pdf(path_id: str, type: str, user: dict = Depends(get_current_user)):
+    """Direct PDF download (no email) — same gating as the email endpoint."""
+    if type not in ("interview", "exam"):
+        raise HTTPException(400, "type must be 'interview' or 'exam'")
+    p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Path not found")
+
+    key = "interview_questions" if type == "interview" else "exam_questions"
+    questions = p.get(key)
+    if not questions:
+        raise HTTPException(400, "Generate the questions first")
+
+    pct = _completion_pct(p)
+    if pct < 0.8:
+        raise HTTPException(403, f"Locked. Currently {round(pct*100)}%.")
+
+    pdf_bytes = pdf_svc.render_questions_pdf(p["topic"], p["level"], type, questions)
+    safe_topic = "".join(c if c.isalnum() else "_" for c in p["topic"])[:40]
+    fname = f"{safe_topic}_{type}_mock.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 # ==========================================================

@@ -42,11 +42,13 @@ def _wrap(title: str, body_html: str, cta_text: str = None, cta_url: str = None)
     """
 
 
-async def _send(to: str, subject: str, html: str):
+async def _send(to: str, subject: str, html: str, attachments: list = None):
     if not RESEND_API_KEY:
         logger.warning("RESEND_API_KEY missing — skipping email to %s", to)
         return None
     params = {"from": f"{APP_NAME} <{SENDER_EMAIL}>", "to": [to], "subject": subject, "html": html}
+    if attachments:
+        params["attachments"] = attachments
     try:
         result = await asyncio.to_thread(resend.Emails.send, params)
         logger.info("Email sent to %s: %s", to, result.get("id") if isinstance(result, dict) else result)
@@ -111,3 +113,20 @@ async def send_premium_contact(name: str, email: str, message: str):
         f"<blockquote style='border-left:4px solid #1A1A1A;padding-left:12px;color:#444;'>{message}</blockquote>",
     )
     return await _send(SUPPORT_EMAIL, f"Premium inquiry from {name}", html)
+
+
+async def send_mock_pdf(to: str, name: str, topic: str, qtype: str, pdf_bytes: bytes):
+    """Email a mock-questions PDF as attachment."""
+    import base64
+    html = _wrap(
+        f"Your {qtype} mock for {topic}",
+        f"<p>Hi {name},</p>"
+        f"<p>Attached is your <strong>{qtype.title()}</strong> mock for the <em>{topic}</em> learning path — "
+        f"complete with model answers, tips and difficulty ratings.</p>"
+        "<p>Practice on your own first, then compare. Good luck!</p>",
+    )
+    attachments = [{
+        "filename": f"{topic[:40].replace(' ', '_')}_{qtype}_mock.pdf",
+        "content": base64.b64encode(pdf_bytes).decode("ascii"),
+    }]
+    return await _send(to, f"{qtype.title()} mock — {topic}", html, attachments=attachments)

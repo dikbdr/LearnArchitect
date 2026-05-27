@@ -1,24 +1,36 @@
-import React, { useEffect, useState } from "react";
-import api, { formatApiErrorDetail } from "@/lib/api";
+import React, { useEffect, useRef, useState } from "react";
+import api, { formatApiErrorDetail, API } from "@/lib/api";
 import { toast } from "sonner";
 import {
-  Lock, Briefcase, GraduationCap, Sparkles, Loader2,
-  ChevronDown, ChevronUp, Lightbulb, ListChecks,
+  Lock, Briefcase, GraduationCap, Sparkles, Loader2, ChevronDown, ChevronUp,
+  Lightbulb, ListChecks, Timer, Play, Pause, RotateCcw, CheckCircle2,
+  Mail, Download, Eye,
 } from "lucide-react";
 
 const TYPES = [
-  { id: "interview", label: "Interview Mock", icon: <Briefcase className="w-4 h-4" /> },
-  { id: "exam",      label: "Exam Mock",      icon: <GraduationCap className="w-4 h-4" /> },
+  { id: "interview", label: "Interview Mock", icon: <Briefcase className="w-4 h-4" />, default_seconds: 120 },
+  { id: "exam",      label: "Exam Mock",      icon: <GraduationCap className="w-4 h-4" />, default_seconds: 180 },
 ];
 
 const DIFF_BG = { Easy: "bg-mint", Medium: "bg-butter", Hard: "bg-rose/60" };
 
+function fmtTime(s) {
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
 export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct = 0 }) {
   const [active, setActive] = useState("interview");
   const [data, setData] = useState({ interview: null, exam: null });
+  const [progress, setProgress] = useState({ interview: {}, exam: {} });
+  const [progressStats, setProgressStats] = useState({ interview: {}, exam: {} });
   const [loading, setLoading] = useState({ interview: false, exam: false });
   const [generating, setGenerating] = useState({ interview: false, exam: false });
-  const [revealed, setRevealed] = useState({}); // { "interview-0": true }
+  const [revealed, setRevealed] = useState({});
+  const [practiceMode, setPracticeMode] = useState(false);
+  const [emailing, setEmailing] = useState(false);
+  const [downloading, setDownloading] = useState(false);
 
   const unlocked = completionPct >= 80;
 
@@ -27,9 +39,20 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
     try {
       const { data: res } = await api.get(`/paths/${pathId}/mock-questions`, { params: { type } });
       setData((s) => ({ ...s, [type]: res }));
-    } catch (e) {
-      // ignore — show generate button
-    } finally {
+      if (res.unlocked) {
+        try {
+          const { data: pr } = await api.get(`/paths/${pathId}/mock-questions/progress`, { params: { type } });
+          setProgress((s) => ({ ...s, [type]: pr.per_question || {} }));
+          setProgressStats((s) => ({ ...s, [type]: pr.stats || {} }));
+          // Mark previously-revealed questions as revealed in UI
+          const newRevealed = {};
+          Object.entries(pr.per_question || {}).forEach(([idx, entry]) => {
+            if (entry.revealed) newRevealed[`${type}-${idx}`] = true;
+          });
+          setRevealed((r) => ({ ...r, ...newRevealed }));
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ } finally {
       setLoading((s) => ({ ...s, [type]: false }));
     }
   };
@@ -58,9 +81,67 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
     }
   };
 
+  const track = async (type, question_index, fields) => {
+    try {
+      await api.post(`/paths/${pathId}/mock-questions/track`, { type, question_index, ...fields });
+      // refresh stats
+      const { data: pr } = await api.get(`/paths/${pathId}/mock-questions/progress`, { params: { type } });
+      setProgress((s) => ({ ...s, [type]: pr.per_question || {} }));
+      setProgressStats((s) => ({ ...s, [type]: pr.stats || {} }));
+    } catch { /* silent */ }
+  };
+
   const toggleReveal = (type, i) => {
     const key = `${type}-${i}`;
-    setRevealed((r) => ({ ...r, [key]: !r[key] }));
+    const willOpen = !revealed[key];
+    setRevealed((r) => ({ ...r, [key]: willOpen }));
+    if (willOpen) {
+      track(type, i, { revealed: true });
+    }
+  };
+
+  const emailPdf = async () => {
+    setEmailing(true);
+    try {
+      const { data: res } = await api.post(`/paths/${pathId}/mock-questions/email-pdf`, { type: active });
+      if (res.sent) {
+        toast.success(`PDF emailed to ${res.to}`);
+      } else {
+        toast.warning("PDF generated but email could not be delivered (Resend sandbox restricts recipients). Use Download instead.");
+      }
+    } catch (e) {
+      const msg = formatApiErrorDetail(e.response?.data?.detail) || "Email failed";
+      toast.error(msg);
+    } finally {
+      setEmailing(false);
+    }
+  };
+
+  const downloadPdf = async () => {
+    setDownloading(true);
+    try {
+      const token = localStorage.getItem("auth_token");
+      const url = `${API}/paths/${pathId}/mock-questions/download?type=${active}`;
+      const res = await fetch(url, {
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const objUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = `${active}_mock.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(objUrl);
+      toast.success("PDF downloaded");
+    } catch {
+      toast.error("Download failed");
+    } finally {
+      setDownloading(false);
+    }
   };
 
   const current = data[active];
@@ -77,20 +158,40 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
           : `Unlocks at 80% completion · Currently at ${completionPct}%`}
       </p>
 
-      {/* Tabs */}
-      <div className="flex flex-wrap gap-2 mb-5" role="tablist">
-        {TYPES.map((t) => (
-          <button
-            key={t.id}
-            role="tab"
-            aria-selected={active === t.id}
-            onClick={() => setActive(t.id)}
-            className={`brut-btn text-sm py-2 px-4 ${active === t.id ? "bg-butter" : "bg-white"}`}
-            data-testid={`mock-tab-${t.id}`}
-          >
-            {t.icon} {t.label}
-          </button>
-        ))}
+      {/* Tabs + action bar */}
+      <div className="flex flex-wrap gap-2 mb-5 items-center justify-between">
+        <div className="flex flex-wrap gap-2" role="tablist">
+          {TYPES.map((t) => (
+            <button
+              key={t.id}
+              role="tab"
+              aria-selected={active === t.id}
+              onClick={() => setActive(t.id)}
+              className={`brut-btn text-sm py-2 px-4 ${active === t.id ? "bg-butter" : "bg-white"}`}
+              data-testid={`mock-tab-${t.id}`}
+            >
+              {t.icon} {t.label}
+            </button>
+          ))}
+        </div>
+        {unlocked && questions && questions.length > 0 && (
+          <div className="flex flex-wrap gap-2 items-center">
+            <button
+              onClick={() => setPracticeMode((v) => !v)}
+              className={`brut-btn text-xs py-1.5 px-3 ${practiceMode ? "bg-mint" : "bg-white"}`}
+              data-testid="toggle-practice-mode"
+              title="Adds a timer to each question"
+            >
+              <Timer className="w-3.5 h-3.5" /> Practice mode {practiceMode ? "ON" : "OFF"}
+            </button>
+            <button onClick={downloadPdf} disabled={downloading} className="brut-btn-ghost text-xs py-1.5 px-3" data-testid="download-pdf-btn">
+              {downloading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />} PDF
+            </button>
+            <button onClick={emailPdf} disabled={emailing} className="brut-btn-primary text-xs py-1.5 px-3" data-testid="email-pdf-btn">
+              {emailing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />} Email me
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Locked state */}
@@ -110,7 +211,7 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
         </div>
       )}
 
-      {/* Unlocked: generator or questions */}
+      {/* Unlocked */}
       {unlocked && (
         <>
           {loading[active] && (
@@ -142,57 +243,190 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
           )}
 
           {!loading[active] && questions && questions.length > 0 && (
-            <div className="space-y-3" data-testid={`${active}-questions-list`}>
-              {questions.map((q, i) => {
-                const key = `${active}-${i}`;
-                const open = !!revealed[key];
-                const diff = q.difficulty || "Medium";
-                return (
-                  <div key={i} className="brut-card bg-white p-5" data-testid={`${active}-q-${i}`}>
-                    <div className="flex items-start justify-between gap-3 flex-wrap">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="brut-tag bg-white">Q{i + 1}</span>
-                        <span className={`brut-tag ${DIFF_BG[diff] || "bg-white"}`}>{diff}</span>
-                        {q.category && <span className="brut-tag bg-lavender">{q.category}</span>}
-                        {q.marks != null && <span className="brut-tag bg-mint">{q.marks} marks</span>}
-                      </div>
-                    </div>
-                    <h4 className="font-heading font-bold text-base md:text-lg mt-3 leading-snug">{q.q}</h4>
-
-                    <button
-                      onClick={() => toggleReveal(active, i)}
-                      className="brut-btn-ghost text-sm py-1.5 px-3 mt-4"
-                      data-testid={`reveal-${active}-${i}`}
-                    >
-                      {open ? (<><ChevronUp className="w-4 h-4" /> Hide solution</>) : (<><ChevronDown className="w-4 h-4" /> Reveal solution</>)}
-                    </button>
-
-                    {open && (
-                      <div className="mt-4 space-y-3" data-testid={`${active}-solution-${i}`}>
-                        <div className="brut-card bg-paper p-4">
-                          <div className="overline">Model answer</div>
-                          <p className="mt-1 text-sm leading-relaxed whitespace-pre-wrap">{q.answer}</p>
-                        </div>
-                        {q.tips && (
-                          <div className="brut-card bg-mint p-3 flex gap-2 text-sm">
-                            <Lightbulb className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                            <div><span className="font-bold">Tip:</span> {q.tips}</div>
-                          </div>
-                        )}
-                        {q.rubric && (
-                          <div className="brut-card bg-butter p-3 flex gap-2 text-sm">
-                            <ListChecks className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                            <div><span className="font-bold">Rubric:</span> {q.rubric}</div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <>
+              {/* Progress stats bar */}
+              <ProgressBar
+                total={questions.length}
+                stats={progressStats[active]}
+              />
+              <div className="space-y-3" data-testid={`${active}-questions-list`}>
+                {questions.map((q, i) => (
+                  <QuestionCard
+                    key={i}
+                    type={active}
+                    index={i}
+                    q={q}
+                    pathId={pathId}
+                    revealed={!!revealed[`${active}-${i}`]}
+                    onToggleReveal={() => toggleReveal(active, i)}
+                    practiceMode={practiceMode}
+                    progressEntry={progress[active]?.[String(i)] || {}}
+                    onTrack={(fields) => track(active, i, fields)}
+                  />
+                ))}
+              </div>
+            </>
           )}
         </>
+      )}
+    </div>
+  );
+}
+
+function ProgressBar({ total, stats }) {
+  const revealed = stats?.revealed || 0;
+  const practiced = stats?.practiced || 0;
+  const time = stats?.total_time_seconds || 0;
+  return (
+    <div className="brut-card bg-white p-4 mb-4 flex flex-wrap items-center justify-between gap-3" data-testid="mock-progress-bar">
+      <div className="flex items-center gap-4 text-sm">
+        <span className="flex items-center gap-1.5"><Eye className="w-4 h-4" /> <strong>{revealed}</strong>/{total} revealed</span>
+        <span className="flex items-center gap-1.5"><CheckCircle2 className="w-4 h-4" /> <strong>{practiced}</strong>/{total} practiced</span>
+        <span className="flex items-center gap-1.5"><Timer className="w-4 h-4" /> <strong>{fmtTime(time)}</strong> total time</span>
+      </div>
+      <div className="h-2 border-2 border-ink rounded-full bg-paper overflow-hidden flex-1 max-w-[180px]">
+        <div className="h-full bg-ink" style={{ width: `${Math.round((practiced / total) * 100)}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function QuestionCard({ type, index, q, revealed, onToggleReveal, practiceMode, progressEntry, onTrack }) {
+  const defaultSeconds = type === "interview" ? 120 : 180;
+  const [remaining, setRemaining] = useState(defaultSeconds);
+  const [running, setRunning] = useState(false);
+  const [elapsed, setElapsed] = useState(0); // session-only seconds
+  const intervalRef = useRef(null);
+
+  const startTimer = () => {
+    if (running) return;
+    setRunning(true);
+    intervalRef.current = setInterval(() => {
+      setRemaining((r) => {
+        if (r <= 1) {
+          clearInterval(intervalRef.current);
+          intervalRef.current = null;
+          setRunning(false);
+          // Persist time on time-up
+          onTrack({ time_seconds: defaultSeconds - 0, practiced: true });
+          setElapsed(defaultSeconds);
+          toast(`Time! Question ${index + 1}.`, { description: "Check the model answer to compare." });
+          return 0;
+        }
+        return r - 1;
+      });
+      setElapsed((e) => e + 1);
+    }, 1000);
+  };
+
+  const pauseTimer = () => {
+    if (!running) return;
+    clearInterval(intervalRef.current);
+    intervalRef.current = null;
+    setRunning(false);
+    if (elapsed > 0) {
+      onTrack({ time_seconds: elapsed });
+      setElapsed(0);
+    }
+  };
+
+  const resetTimer = () => {
+    if (intervalRef.current) clearInterval(intervalRef.current);
+    intervalRef.current = null;
+    setRunning(false);
+    if (elapsed > 0) {
+      onTrack({ time_seconds: elapsed });
+      setElapsed(0);
+    }
+    setRemaining(defaultSeconds);
+  };
+
+  const markPracticed = () => onTrack({ practiced: !progressEntry.practiced });
+
+  useEffect(() => () => { if (intervalRef.current) clearInterval(intervalRef.current); }, []);
+
+  const diff = q.difficulty || "Medium";
+  const isPracticed = !!progressEntry.practiced;
+  const wasRevealed = !!progressEntry.revealed;
+  const savedTime = progressEntry.time_seconds || 0;
+
+  // Timer color: warning when <30s left
+  const timerColor = remaining <= 30 ? "bg-rose text-paper" : remaining <= 60 ? "bg-butter" : "bg-mint";
+
+  return (
+    <div className="brut-card bg-white p-5" data-testid={`${type}-q-${index}`}>
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="brut-tag bg-white">Q{index + 1}</span>
+          <span className={`brut-tag ${DIFF_BG[diff] || "bg-white"}`}>{diff}</span>
+          {q.category && <span className="brut-tag bg-lavender">{q.category}</span>}
+          {q.marks != null && <span className="brut-tag bg-mint">{q.marks} marks</span>}
+          {wasRevealed && <span className="brut-tag bg-paper text-ink/60"><Eye className="w-3 h-3" /> seen</span>}
+          {isPracticed && <span className="brut-tag bg-mint"><CheckCircle2 className="w-3 h-3" /> practiced</span>}
+          {savedTime > 0 && <span className="brut-tag bg-white"><Timer className="w-3 h-3" /> {fmtTime(savedTime)}</span>}
+        </div>
+      </div>
+      <h4 className="font-heading font-bold text-base md:text-lg mt-3 leading-snug">{q.q}</h4>
+
+      {/* Practice mode timer */}
+      {practiceMode && (
+        <div className="mt-4 brut-card p-3 bg-paper flex flex-wrap items-center justify-between gap-3" data-testid={`${type}-timer-${index}`}>
+          <div className={`px-3 py-1 border-2 border-ink rounded-md font-mono text-xl font-black ${timerColor}`}>
+            {fmtTime(remaining)}
+          </div>
+          <div className="flex items-center gap-2">
+            {!running ? (
+              <button onClick={startTimer} className="brut-btn-primary text-xs py-1.5 px-3" data-testid={`timer-start-${type}-${index}`}>
+                <Play className="w-3.5 h-3.5" /> Start
+              </button>
+            ) : (
+              <button onClick={pauseTimer} className="brut-btn bg-butter text-xs py-1.5 px-3" data-testid={`timer-pause-${type}-${index}`}>
+                <Pause className="w-3.5 h-3.5" /> Pause
+              </button>
+            )}
+            <button onClick={resetTimer} className="brut-btn-ghost text-xs py-1.5 px-3" data-testid={`timer-reset-${type}-${index}`}>
+              <RotateCcw className="w-3.5 h-3.5" /> Reset
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-4 flex items-center gap-2 flex-wrap">
+        <button
+          onClick={onToggleReveal}
+          className="brut-btn-ghost text-sm py-1.5 px-3"
+          data-testid={`reveal-${type}-${index}`}
+        >
+          {revealed ? (<><ChevronUp className="w-4 h-4" /> Hide solution</>) : (<><ChevronDown className="w-4 h-4" /> Reveal solution</>)}
+        </button>
+        <button
+          onClick={markPracticed}
+          className={`brut-btn text-sm py-1.5 px-3 ${isPracticed ? "bg-mint" : "bg-white"}`}
+          data-testid={`mark-practiced-${type}-${index}`}
+        >
+          <CheckCircle2 className="w-4 h-4" /> {isPracticed ? "Practiced" : "Mark practiced"}
+        </button>
+      </div>
+
+      {revealed && (
+        <div className="mt-4 space-y-3" data-testid={`${type}-solution-${index}`}>
+          <div className="brut-card bg-paper p-4">
+            <div className="overline">Model answer</div>
+            <p className="mt-1 text-sm leading-relaxed whitespace-pre-wrap">{q.answer}</p>
+          </div>
+          {q.tips && (
+            <div className="brut-card bg-mint p-3 flex gap-2 text-sm">
+              <Lightbulb className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <div><span className="font-bold">Tip:</span> {q.tips}</div>
+            </div>
+          )}
+          {q.rubric && (
+            <div className="brut-card bg-butter p-3 flex gap-2 text-sm">
+              <ListChecks className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <div><span className="font-bold">Rubric:</span> {q.rubric}</div>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
