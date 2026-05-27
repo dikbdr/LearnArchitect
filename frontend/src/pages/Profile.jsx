@@ -5,28 +5,35 @@ import { useAuth } from "@/context/AuthContext";
 import api from "@/lib/api";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
-import { User, Sparkles, Crown, Volume2, CheckCircle2 } from "lucide-react";
+import { User, Sparkles, Crown, Volume2, CheckCircle2, Eye, Briefcase, Timer } from "lucide-react";
 
 const PLAN_BG = { free: "bg-white", basic: "bg-mint", standard: "bg-butter", premium: "bg-lavender" };
+
+function fmtTime(s) {
+  if (!s) return "0m";
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
 
 export default function Profile() {
   const { user, setUser } = useAuth();
   const [name, setName] = useState(user?.name || "");
   const [voice, setVoice] = useState(user?.voice_pref || "alloy");
   const [voices, setVoices] = useState([]);
-  const [stats, setStats] = useState({ paths: 0, lessons_done: 0, total_lessons: 0, avg_quiz: 0 });
+  const [stats, setStats] = useState({
+    paths_count: 0, lessons_done: 0, total_lessons: 0, avg_quiz_score: 0,
+    mocks_revealed_total: 0, mocks_practiced_total: 0,
+    mocks_revealed_week: 0, mocks_practiced_week: 0,
+    total_practice_seconds: 0,
+  });
   const [saving, setSaving] = useState(false);
   const [previewing, setPreviewing] = useState(false);
 
   useEffect(() => {
     api.get("/config/voices").then(({ data }) => setVoices(data)).catch(() => {});
-    api.get("/paths").then(({ data }) => {
-      const totalDone = data.reduce((s, p) => s + (p.completed_lessons || 0), 0);
-      const totalL = data.reduce((s, p) => s + (p.total_lessons || 0), 0);
-      const scored = data.filter((p) => p.quiz_score != null);
-      const avg = scored.length ? Math.round(scored.reduce((s, p) => s + p.quiz_score, 0) / scored.length) : 0;
-      setStats({ paths: data.length, lessons_done: totalDone, total_lessons: totalL, avg_quiz: avg });
-    }).catch(() => {});
+    api.get("/profile/stats").then(({ data }) => setStats(data)).catch(() => {});
   }, []);
 
   const save = async (e) => {
@@ -80,10 +87,33 @@ export default function Profile() {
 
           {/* Stats */}
           <div className="brut-card p-6 bg-white lg:col-span-2 grid grid-cols-2 sm:grid-cols-4 gap-4">
-            <Stat label="Paths" value={stats.paths} />
+            <Stat label="Paths" value={stats.paths_count} />
             <Stat label="Lessons done" value={`${stats.lessons_done}/${stats.total_lessons}`} />
-            <Stat label="Avg quiz" value={`${stats.avg_quiz}%`} />
+            <Stat label="Avg quiz" value={`${stats.avg_quiz_score}%`} />
             <Stat label="Member" value={user?.role === "admin" ? "Admin" : "User"} />
+          </div>
+
+          {/* Mock practice stats — gamification */}
+          <div className="brut-card p-6 bg-lavender lg:col-span-3">
+            <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+              <div className="overline flex items-center gap-2"><Briefcase className="w-4 h-4" /> Mock practice</div>
+              {(user?.plan !== "standard" && user?.plan !== "premium") && (
+                <Link to="/pricing" className="brut-btn-primary text-xs py-1.5 px-3" data-testid="profile-upgrade-mocks">
+                  <Sparkles className="w-3 h-3" /> Unlock with Standard
+                </Link>
+              )}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4" data-testid="mock-stats">
+              <Stat label="Practiced (week)" value={stats.mocks_practiced_week} icon={<CheckCircle2 className="w-4 h-4" />} />
+              <Stat label="Revealed (week)" value={stats.mocks_revealed_week} icon={<Eye className="w-4 h-4" />} />
+              <Stat label="Practiced (all)" value={stats.mocks_practiced_total} />
+              <Stat label="Total time" value={fmtTime(stats.total_practice_seconds)} icon={<Timer className="w-4 h-4" />} />
+            </div>
+            {stats.mocks_practiced_week > 0 && (
+              <p className="mt-4 text-sm text-ink/80" data-testid="mocks-this-week">
+                🔥 You practiced <strong>{stats.mocks_practiced_week} mock{stats.mocks_practiced_week !== 1 ? "s" : ""}</strong> this week. Keep the streak going!
+              </p>
+            )}
           </div>
 
           {/* Profile form */}
@@ -142,10 +172,10 @@ export default function Profile() {
   );
 }
 
-function Stat({ label, value }) {
+function Stat({ label, value, icon }) {
   return (
     <div>
-      <div className="overline">{label}</div>
+      <div className="overline flex items-center gap-1.5">{icon}{label}</div>
       <div className="font-heading font-black text-2xl mt-0.5">{value}</div>
     </div>
   );

@@ -173,3 +173,193 @@ def render_questions_pdf(topic: str, level: str, qtype: str, questions: list) ->
 
     doc.build(story)
     return buf.getvalue()
+
+
+def render_full_path_pdf(path: dict) -> bytes:
+    """Render the entire learning path (overview + modules + lessons + projects + solutions + mocks) as PDF."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=LETTER,
+        leftMargin=0.7 * inch, rightMargin=0.7 * inch,
+        topMargin=0.6 * inch, bottomMargin=0.6 * inch,
+        title=f"{path.get('topic', 'Path')} — Full Learning Path",
+        author="LearnArchitect by DikSoft",
+    )
+    styles = getSampleStyleSheet()
+    overline = ParagraphStyle("ov", parent=styles["Normal"], fontName="Helvetica-Bold",
+                              fontSize=8, textColor=INK, leading=11, spaceAfter=2)
+    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontName="Helvetica-Bold",
+                        fontSize=26, leading=30, textColor=INK, spaceAfter=4)
+    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontName="Helvetica-Bold",
+                        fontSize=18, leading=22, textColor=INK, spaceBefore=14, spaceAfter=8)
+    h3 = ParagraphStyle("h3", parent=styles["Heading3"], fontName="Helvetica-Bold",
+                        fontSize=13, leading=16, textColor=INK, spaceBefore=8, spaceAfter=4)
+    body = ParagraphStyle("body", parent=styles["BodyText"], fontName="Helvetica",
+                          fontSize=10.5, leading=15, textColor=INK, alignment=TA_LEFT, spaceAfter=4)
+    label = ParagraphStyle("label", parent=styles["Normal"], fontName="Helvetica-Bold",
+                           fontSize=8, textColor=INK, spaceAfter=2)
+    small = ParagraphStyle("small", parent=styles["Normal"], fontName="Helvetica",
+                           fontSize=8.5, textColor=HexColor("#444444"), leading=12)
+    code_style = ParagraphStyle("code", parent=styles["Normal"], fontName="Courier",
+                                fontSize=8.5, textColor=PAPER, backColor=INK,
+                                leading=12, leftIndent=6, rightIndent=6, spaceBefore=4, spaceAfter=4)
+
+    story = []
+    content = path.get("content") or {}
+    overview = content.get("overview") or {}
+    modules = content.get("modules") or []
+    projects = content.get("projects") or []
+    resources = content.get("resources") or {}
+    roadmap = content.get("roadmap") or []
+    project_solutions = path.get("project_solutions") or {}
+    interview_qs = path.get("interview_questions") or []
+    exam_qs = path.get("exam_questions") or []
+
+    # ---- Cover ----
+    story.append(Paragraph("DIKSOFT · LEARNARCHITECT", overline))
+    story.append(Spacer(1, 4))
+    story.append(Paragraph(_esc(path.get("topic", "Learning Path")), h1))
+    story.append(Paragraph(
+        f'<font color="#444444">{_esc(path.get("level", ""))} level · Full path export</font>',
+        ParagraphStyle("sub", parent=styles["Normal"], fontSize=12, leading=16,
+                       textColor=HexColor("#444444"), spaceAfter=10),
+    ))
+    story.append(HRFlowable(width="100%", thickness=2, color=INK, spaceBefore=4, spaceAfter=18))
+
+    if overview.get("what"):
+        story.append(Paragraph("OVERVIEW", label))
+        story.append(Paragraph(_esc(overview["what"]), body))
+    if overview.get("why"):
+        story.append(Paragraph("WHY IT MATTERS", label))
+        story.append(Paragraph(_esc(overview["why"]), body))
+    if overview.get("applications"):
+        story.append(Paragraph("REAL-WORLD APPLICATIONS", label))
+        for a in overview["applications"]:
+            story.append(Paragraph(f"· {_esc(a)}", body))
+
+    story.append(Spacer(1, 12))
+    story.append(Paragraph(
+        f"Generated {datetime.now(timezone.utc).strftime('%b %d, %Y · %H:%M UTC')}",
+        small,
+    ))
+    story.append(PageBreak())
+
+    # ---- Modules ----
+    if modules:
+        story.append(Paragraph("Learning Path", h1))
+        story.append(HRFlowable(width="100%", thickness=1, color=INK, spaceBefore=4, spaceAfter=10))
+        for mi, m in enumerate(modules):
+            story.append(Paragraph(f"MODULE {mi + 1}", overline))
+            story.append(Paragraph(_esc(m.get("title", "")), h2))
+            if m.get("summary"):
+                story.append(Paragraph(_esc(m["summary"]), body))
+            for li, lsn in enumerate(m.get("lessons") or []):
+                story.append(Paragraph(f"Lesson {li + 1}: {_esc(lsn.get('title', ''))}", h3))
+                if lsn.get("explanation"):
+                    story.append(Paragraph(_esc(lsn["explanation"]), body))
+                if lsn.get("example"):
+                    story.append(Paragraph(f"<i>Example:</i> {_esc(lsn['example'])}", body))
+            if m.get("exercise"):
+                story.append(Paragraph("EXERCISE", label))
+                story.append(Paragraph(_esc(m["exercise"]), body))
+            story.append(Spacer(1, 6))
+
+    # ---- Projects + solutions ----
+    if projects:
+        story.append(PageBreak())
+        story.append(Paragraph("Projects", h1))
+        story.append(HRFlowable(width="100%", thickness=1, color=INK, spaceBefore=4, spaceAfter=10))
+        for pi, proj in enumerate(projects):
+            story.append(Paragraph(f"PROJECT {pi + 1}", overline))
+            story.append(Paragraph(_esc(proj.get("title", "")), h2))
+            if proj.get("description"):
+                story.append(Paragraph(_esc(proj["description"]), body))
+            if proj.get("features"):
+                story.append(Paragraph("FEATURES", label))
+                for f in proj["features"]:
+                    story.append(Paragraph(f"· {_esc(f)}", body))
+            if proj.get("tools"):
+                story.append(Paragraph("TOOLS", label))
+                story.append(Paragraph(", ".join(_esc(t) for t in proj["tools"]), body))
+            if proj.get("steps"):
+                story.append(Paragraph("BUILD STEPS", label))
+                for si, s in enumerate(proj["steps"]):
+                    story.append(Paragraph(f"{si + 1}. {_esc(s)}", body))
+
+            # Cached solution
+            sol = project_solutions.get(str(pi))
+            if sol:
+                story.append(Spacer(1, 6))
+                story.append(Paragraph("SOLUTION GUIDE", label))
+                if sol.get("overview"):
+                    story.append(Paragraph(_esc(sol["overview"]), body))
+                for ss_i, ss in enumerate(sol.get("steps") or []):
+                    story.append(Paragraph(f"Step {ss_i + 1}: {_esc(ss.get('title', ''))}", h3))
+                    if ss.get("explanation"):
+                        story.append(Paragraph(_esc(ss["explanation"]), body))
+                    if ss.get("code"):
+                        story.append(Paragraph(_esc(ss["code"]).replace("\n", "<br/>"), code_style))
+                    if ss.get("tip"):
+                        story.append(Paragraph(f"<i>Tip: {_esc(ss['tip'])}</i>", body))
+            story.append(Spacer(1, 10))
+
+    # ---- Resources ----
+    if any(resources.values() if isinstance(resources, dict) else []):
+        story.append(PageBreak())
+        story.append(Paragraph("Resources", h1))
+        story.append(HRFlowable(width="100%", thickness=1, color=INK, spaceBefore=4, spaceAfter=10))
+        sections = [
+            ("Cheatsheet",          resources.get("cheatsheet")),
+            ("Tools",               resources.get("tools")),
+            ("Libraries",           resources.get("libraries")),
+            ("Best practices",      resources.get("best_practices")),
+            ("Mistakes to avoid",   resources.get("mistakes_to_avoid")),
+        ]
+        for title, items in sections:
+            if not items:
+                continue
+            story.append(Paragraph(title.upper(), label))
+            for it in items:
+                story.append(Paragraph(f"· {_esc(it)}", body))
+            story.append(Spacer(1, 4))
+
+    # ---- Roadmap ----
+    if roadmap:
+        story.append(Spacer(1, 10))
+        story.append(Paragraph("Roadmap to mastery", h2))
+        for r in roadmap:
+            story.append(Paragraph(_esc(r.get("stage", "")), h3))
+            for g in r.get("goals") or []:
+                story.append(Paragraph(f"· {_esc(g)}", body))
+
+    # ---- Mocks ----
+    def _mock_section(title, qs):
+        story.append(PageBreak())
+        story.append(Paragraph(title, h1))
+        story.append(HRFlowable(width="100%", thickness=1, color=INK, spaceBefore=4, spaceAfter=10))
+        for i, q in enumerate(qs):
+            story.append(Paragraph(f"Q{i + 1}  ·  {_esc(q.get('difficulty', 'Medium'))}", overline))
+            story.append(Paragraph(_esc(q.get("q", "")), h3))
+            story.append(Paragraph("MODEL ANSWER", label))
+            story.append(Paragraph(_esc(q.get("answer", "")), body))
+            if q.get("tips"):
+                story.append(Paragraph(f"<i>Tip: {_esc(q['tips'])}</i>", body))
+            if q.get("rubric"):
+                story.append(Paragraph(f"<i>Rubric: {_esc(q['rubric'])}</i>", body))
+            story.append(Spacer(1, 6))
+
+    if interview_qs:
+        _mock_section("Interview Mock", interview_qs)
+    if exam_qs:
+        _mock_section("Exam Mock", exam_qs)
+
+    # ---- Footer ----
+    story.append(Spacer(1, 18))
+    story.append(HRFlowable(width="100%", thickness=2, color=INK, spaceBefore=4, spaceAfter=10))
+    story.append(Paragraph(
+        "DikSoft™ · LearnArchitect v1.0.0 · Proprietary License · gomixings@gmail.com",
+        small,
+    ))
+
+    doc.build(story)
+    return buf.getvalue()

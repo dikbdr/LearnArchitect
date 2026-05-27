@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import api, { formatApiErrorDetail, API } from "@/lib/api";
+import { useAuth } from "@/context/AuthContext";
 import { toast } from "sonner";
 import {
   Lock, Briefcase, GraduationCap, Sparkles, Loader2, ChevronDown, ChevronUp,
   Lightbulb, ListChecks, Timer, Play, Pause, RotateCcw, CheckCircle2,
-  Mail, Download, Eye,
+  Mail, Download, Eye, Crown,
 } from "lucide-react";
 
 const TYPES = [
@@ -21,6 +23,10 @@ function fmtTime(s) {
 }
 
 export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct = 0 }) {
+  const { user } = useAuth();
+  const PAID_MOCK_PLANS = new Set(["standard", "premium"]);
+  const hasPlanAccess = user && PAID_MOCK_PLANS.has(user.plan);
+
   const [active, setActive] = useState("interview");
   const [data, setData] = useState({ interview: null, exam: null });
   const [progress, setProgress] = useState({ interview: {}, exam: {} });
@@ -32,9 +38,10 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
   const [emailing, setEmailing] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
-  const unlocked = completionPct >= 80;
+  const unlocked = hasPlanAccess && completionPct >= 80;
 
   const fetchType = async (type) => {
+    if (!hasPlanAccess) return;
     setLoading((s) => ({ ...s, [type]: true }));
     try {
       const { data: res } = await api.get(`/paths/${pathId}/mock-questions`, { params: { type } });
@@ -153,12 +160,48 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
         <ListChecks className="w-6 h-6" /> Mock questions
       </h2>
       <p className="text-sm text-ink/70 mb-5">
-        {unlocked
+        {!hasPlanAccess
+          ? "Available on the Standard plan — unlock for every learning path."
+          : unlocked
           ? "Unlocked! Practice with AI-generated interview & exam questions tailored to your path."
           : `Unlocks at 80% completion · Currently at ${completionPct}%`}
       </p>
 
+      {/* Plan paywall — shown to free/basic users */}
+      {!hasPlanAccess && (
+        <div className="brut-card p-8 bg-lavender" data-testid="mock-plan-paywall">
+          <div className="flex items-start justify-between gap-4 flex-wrap">
+            <div className="flex-1 min-w-[260px]">
+              <span className="brut-tag bg-butter"><Crown className="w-3 h-3" /> Standard plan feature</span>
+              <h3 className="font-heading font-black text-2xl md:text-3xl mt-3">
+                Interview & Exam mocks — for <em>every</em> learning path.
+              </h3>
+              <p className="mt-3 text-sm leading-relaxed text-ink/85 max-w-xl">
+                10 AI-tailored interview questions (with model answers + interviewer tips), 10 exam questions
+                (with model answers + marking rubric), built-in practice mode with timers, progress tracking,
+                and one-click PDF export.
+              </p>
+              <ul className="mt-4 space-y-1.5 text-sm">
+                <li className="flex gap-2"><CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" /> 20 learning paths included</li>
+                <li className="flex gap-2"><CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" /> Unlimited mock generation on every path</li>
+                <li className="flex gap-2"><CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" /> Email/download PDFs of question sets</li>
+                <li className="flex gap-2"><CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" /> Practice mode timer & resume tracking</li>
+              </ul>
+              <Link to="/pricing" className="brut-btn-primary mt-6 text-sm" data-testid="upgrade-to-standard-btn">
+                <Sparkles className="w-4 h-4" /> Upgrade to Standard — $15
+              </Link>
+            </div>
+            <div className="text-center">
+              <div className="w-24 h-24 bg-butter border-2 border-ink rounded-md shadow-brut flex items-center justify-center rotate-[-4deg]">
+                <Briefcase className="w-10 h-10" strokeWidth={2.5} />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Tabs + action bar */}
+      {hasPlanAccess && (
       <div className="flex flex-wrap gap-2 mb-5 items-center justify-between">
         <div className="flex flex-wrap gap-2" role="tablist">
           {TYPES.map((t) => (
@@ -193,9 +236,10 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
           </div>
         )}
       </div>
+      )}
 
       {/* Locked state */}
-      {!unlocked && (
+      {hasPlanAccess && !unlocked && (
         <div className="brut-card p-8 bg-paper text-center" data-testid="mock-locked">
           <Lock className="w-12 h-12 mx-auto" />
           <h3 className="font-heading font-black text-2xl mt-3">Locked</h3>
@@ -212,7 +256,7 @@ export default function MockQuestions({ pathId, model = "gpt-5.2", completionPct
       )}
 
       {/* Unlocked */}
-      {unlocked && (
+      {hasPlanAccess && unlocked && (
         <>
           {loading[active] && (
             <div className="brut-card p-6 bg-white text-sm text-ink/70">Loading…</div>

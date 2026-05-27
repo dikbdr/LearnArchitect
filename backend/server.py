@@ -58,11 +58,13 @@ logger = logging.getLogger(__name__)
 
 
 # -------- Plan config --------
+MOCK_PLANS = {"standard", "premium"}  # Plans with access to Interview/Exam mocks
+
 PLANS = {
-    "free":     {"id": "free",     "label": "Free",     "credits": 1,  "price": 0.0,  "stripe_amount": None},
-    "basic":    {"id": "basic",    "label": "Basic",    "credits": 6,  "price": 5.0,  "stripe_amount": 5.0},
-    "standard": {"id": "standard", "label": "Standard", "credits": 20, "price": 15.0, "stripe_amount": 15.0},
-    "premium":  {"id": "premium",  "label": "Premium",  "credits": 999,"price": None, "stripe_amount": None},
+    "free":     {"id": "free",     "label": "Free",     "credits": 1,  "price": 0.0,  "stripe_amount": None, "mocks": False},
+    "basic":    {"id": "basic",    "label": "Basic",    "credits": 6,  "price": 5.0,  "stripe_amount": 5.0,  "mocks": False},
+    "standard": {"id": "standard", "label": "Standard", "credits": 20, "price": 15.0, "stripe_amount": 15.0, "mocks": True},
+    "premium":  {"id": "premium",  "label": "Premium",  "credits": 999,"price": None, "stripe_amount": None, "mocks": True},
 }
 
 
@@ -277,6 +279,63 @@ async def update_profile(payload: UpdateProfileIn, user: dict = Depends(get_curr
         await db.users.update_one({"id": user["id"]}, {"$set": updates})
     refreshed = await db.users.find_one({"id": user["id"]})
     return public_user(refreshed)
+
+
+@api_router.get("/profile/stats")
+async def profile_stats(user: dict = Depends(get_current_user)):
+    """Aggregate stats across all paths — including mock practice this week."""
+    week_ago_iso = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+
+    cursor = db.learning_paths.find(
+        {"user_id": user["id"]},
+        {"_id": 0, "content": 1, "completed_lessons": 1, "quiz_score": 1, "mock_progress": 1, "created_at": 1},
+    )
+
+    paths_count = 0
+    total_lessons = 0
+    lessons_done = 0
+    quiz_scores: List[int] = []
+
+    mocks_revealed_total = 0
+    mocks_practiced_total = 0
+    mocks_revealed_week = 0
+    mocks_practiced_week = 0
+    total_practice_seconds = 0
+
+    async for p in cursor:
+        paths_count += 1
+        modules = (p.get("content") or {}).get("modules") or []
+        total_lessons += sum(len(m.get("lessons", []) or []) for m in modules)
+        lessons_done += len(p.get("completed_lessons") or [])
+        if p.get("quiz_score") is not None:
+            quiz_scores.append(int(p["quiz_score"]))
+
+        mp = p.get("mock_progress") or {}
+        for qtype in ("interview", "exam"):
+            for entry in (mp.get(qtype) or {}).values():
+                if entry.get("revealed"):
+                    mocks_revealed_total += 1
+                if entry.get("practiced"):
+                    mocks_practiced_total += 1
+                total_practice_seconds += int(entry.get("time_seconds") or 0)
+                ts = entry.get("last_updated_at")
+                if ts and ts >= week_ago_iso:
+                    if entry.get("revealed"):
+                        mocks_revealed_week += 1
+                    if entry.get("practiced"):
+                        mocks_practiced_week += 1
+
+    return {
+        "paths_count": paths_count,
+        "total_lessons": total_lessons,
+        "lessons_done": lessons_done,
+        "avg_quiz_score": round(sum(quiz_scores) / len(quiz_scores)) if quiz_scores else 0,
+        "mocks_revealed_total": mocks_revealed_total,
+        "mocks_practiced_total": mocks_practiced_total,
+        "mocks_revealed_week": mocks_revealed_week,
+        "mocks_practiced_week": mocks_practiced_week,
+        "total_practice_seconds": total_practice_seconds,
+    }
 
 
 # ==========================================================
@@ -572,6 +631,15 @@ def _completion_pct(p: dict) -> float:
     return done / total
 
 
+def _require_mock_access(user: dict):
+    plan = user.get("plan", "free")
+    if plan not in MOCK_PLANS:
+        raise HTTPException(
+            status_code=402,
+            detail="Interview & Exam mocks are a Standard plan feature. Upgrade to unlock.",
+        )
+
+
 @api_router.get("/paths/{path_id}/mock-questions")
 async def get_mock_questions(path_id: str, type: str, user: dict = Depends(get_current_user)):
     if type not in ("interview", "exam"):
@@ -580,12 +648,15 @@ async def get_mock_questions(path_id: str, type: str, user: dict = Depends(get_c
     if not p:
         raise HTTPException(404, "Path not found")
     pct = _completion_pct(p)
+    has_access = user.get("plan", "free") in MOCK_PLANS
     key = "interview_questions" if type == "interview" else "exam_questions"
     return {
-        "unlocked": pct >= 0.8,
+        "plan_access": has_access,
+        "user_plan": user.get("plan", "free"),
+        "unlocked": has_access and pct >= 0.8,
         "completion_pct": round(pct * 100),
         "type": type,
-        "questions": p.get(key) if pct >= 0.8 else None,
+        "questions": p.get(key) if (has_access and pct >= 0.8) else None,
     }
 
 
@@ -593,6 +664,7 @@ async def get_mock_questions(path_id: str, type: str, user: dict = Depends(get_c
 async def generate_mock_questions(path_id: str, payload: MockQuestionsIn, user: dict = Depends(get_current_user)):
     if payload.type not in ("interview", "exam"):
         raise HTTPException(400, "type must be 'interview' or 'exam'")
+    _require_mock_access(user)
 
     p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
     if not p:
@@ -637,6 +709,7 @@ async def generate_mock_questions(path_id: str, payload: MockQuestionsIn, user: 
 async def get_mock_progress(path_id: str, type: str, user: dict = Depends(get_current_user)):
     if type not in ("interview", "exam"):
         raise HTTPException(400, "type must be 'interview' or 'exam'")
+    _require_mock_access(user)
     p = await db.learning_paths.find_one(
         {"id": path_id, "user_id": user["id"]},
         {"_id": 0, "id": 1, "mock_progress": 1},
@@ -663,6 +736,7 @@ async def get_mock_progress(path_id: str, type: str, user: dict = Depends(get_cu
 async def track_mock(path_id: str, payload: TrackMockIn, user: dict = Depends(get_current_user)):
     if payload.type not in ("interview", "exam"):
         raise HTTPException(400, "type must be 'interview' or 'exam'")
+    _require_mock_access(user)
 
     p = await db.learning_paths.find_one(
         {"id": path_id, "user_id": user["id"]},
@@ -695,6 +769,7 @@ async def track_mock(path_id: str, payload: TrackMockIn, user: dict = Depends(ge
 async def email_mock_pdf(path_id: str, payload: EmailMockPdfIn, user: dict = Depends(get_current_user)):
     if payload.type not in ("interview", "exam"):
         raise HTTPException(400, "type must be 'interview' or 'exam'")
+    _require_mock_access(user)
     p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
     if not p:
         raise HTTPException(404, "Path not found")
@@ -730,6 +805,7 @@ async def download_mock_pdf(path_id: str, type: str, user: dict = Depends(get_cu
     """Direct PDF download (no email) — same gating as the email endpoint."""
     if type not in ("interview", "exam"):
         raise HTTPException(400, "type must be 'interview' or 'exam'")
+    _require_mock_access(user)
     p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
     if not p:
         raise HTTPException(404, "Path not found")
@@ -746,6 +822,32 @@ async def download_mock_pdf(path_id: str, type: str, user: dict = Depends(get_cu
     pdf_bytes = pdf_svc.render_questions_pdf(p["topic"], p["level"], type, questions)
     safe_topic = "".join(c if c.isalnum() else "_" for c in p["topic"])[:40]
     fname = f"{safe_topic}_{type}_mock.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@api_router.get("/paths/{path_id}/export/pdf")
+async def export_full_path_pdf(path_id: str, user: dict = Depends(get_current_user)):
+    """Export full path (overview + lessons + projects + solutions + mocks if available)."""
+    p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Path not found")
+
+    # If user is not on Standard+, strip mocks before rendering
+    if user.get("plan", "free") not in MOCK_PLANS:
+        p = {**p, "interview_questions": None, "exam_questions": None}
+
+    try:
+        pdf_bytes = pdf_svc.render_full_path_pdf(p)
+    except Exception as e:
+        logger.exception("Full path PDF render failed")
+        raise HTTPException(500, f"PDF generation failed: {e}")
+
+    safe_topic = "".join(c if c.isalnum() else "_" for c in p["topic"])[:40]
+    fname = f"{safe_topic}_full_path.pdf"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",

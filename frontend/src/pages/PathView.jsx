@@ -5,11 +5,11 @@ import Footer from "@/components/Footer";
 import VideoPlayer from "@/components/VideoPlayer";
 import ProjectSolutionModal from "@/components/ProjectSolutionModal";
 import MockQuestions from "@/components/MockQuestions";
-import api from "@/lib/api";
+import api, { API } from "@/lib/api";
 import { toast } from "sonner";
 import {
   CheckCircle2, Circle, BookOpen, Wrench, Lightbulb, AlertTriangle, Trophy,
-  ListChecks, ArrowRight, Sparkles, MapPin, Library, ChevronLeft, Code,
+  ListChecks, ArrowRight, Sparkles, MapPin, Library, ChevronLeft, Code, Download,
 } from "lucide-react";
 
 const LEVEL_BG = { Beginner: "bg-mint", Intermediate: "bg-butter", Advanced: "bg-lavender" };
@@ -21,6 +21,33 @@ export default function PathView() {
   const [loading, setLoading] = useState(true);
   const [solutionOpen, setSolutionOpen] = useState(false);
   const [solutionProject, setSolutionProject] = useState({ index: 0, title: "" });
+  const [exporting, setExporting] = useState(false);
+
+  const exportFullPdf = async () => {
+    setExporting(true);
+    try {
+      const token = localStorage.getItem("auth_token");
+      const res = await fetch(`${API}/paths/${id}/export/pdf`, {
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${(path?.topic || "path").replace(/[^a-z0-9]+/gi, "_")}_full_path.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      toast.success("Full path PDF downloaded");
+    } catch (e) {
+      toast.error("Export failed");
+    } finally {
+      setExporting(false);
+    }
+  };
 
   useEffect(() => {
     (async () => {
@@ -83,10 +110,21 @@ export default function PathView() {
 
         {/* Header */}
         <div className={`brut-card p-8 mt-4 ${LEVEL_BG[path.level] || "bg-white"}`}>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="brut-tag bg-white">{path.level}</span>
-            <span className="brut-tag bg-white">{path.model}</span>
-            <span className="brut-tag bg-white">{path.focus}</span>
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="brut-tag bg-white">{path.level}</span>
+              <span className="brut-tag bg-white">{path.model}</span>
+              <span className="brut-tag bg-white">{path.focus}</span>
+            </div>
+            <button
+              onClick={exportFullPdf}
+              disabled={exporting}
+              className="brut-btn bg-white text-xs py-1.5 px-3"
+              data-testid="export-full-pdf-btn"
+              title="Download the full learning path as a PDF"
+            >
+              <Download className="w-3.5 h-3.5" /> {exporting ? "Exporting…" : "Export full PDF"}
+            </button>
           </div>
           <h1 className="font-heading font-black tracking-tighter text-4xl md:text-6xl mt-4">{path.topic}</h1>
           {overview.what && <p className="mt-4 text-base md:text-lg max-w-3xl text-ink/85 leading-relaxed">{overview.what}</p>}

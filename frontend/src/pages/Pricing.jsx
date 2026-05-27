@@ -10,7 +10,7 @@ import { Check, Sparkles, Mail, Crown } from "lucide-react";
 const PLAN_META = {
   free:     { color: "bg-white",     features: ["1 learning path", "Auto-generated quizzes", "Progress tracking", "AI chat assistant"] },
   basic:    { color: "bg-mint",      features: ["6 learning paths", "Everything in Free", "Voice chat assistant", "Email reminders"] },
-  standard: { color: "bg-butter",    features: ["20 learning paths", "Everything in Basic", "AI chapter videos", "Priority support"] },
+  standard: { color: "bg-butter",    badge: "Recruiter favorite", features: ["20 learning paths", "Everything in Basic", "Interview Mocks (10 Qs per path)", "Exam Mocks (10 Qs per path)", "Practice timer + PDF export", "AI chapter videos"] },
   premium:  { color: "bg-lavender",  features: ["Unlimited paths", "Everything in Standard", "Custom curricula", "Direct support line"] },
 };
 
@@ -90,7 +90,12 @@ export default function Pricing() {
             const meta = PLAN_META[p.id] || PLAN_META.free;
             const isCurrent = user && user.plan === p.id;
             return (
-              <div key={p.id} className={`brut-card brut-card-hover p-6 ${meta.color}`} data-testid={`plan-${p.id}`}>
+              <div key={p.id} className={`brut-card brut-card-hover p-6 ${meta.color} relative`} data-testid={`plan-${p.id}`}>
+                {meta.badge && (
+                  <div className="absolute -top-3 left-4 brut-tag bg-rose text-ink shadow-brut" data-testid={`plan-badge-${p.id}`}>
+                    {meta.badge}
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <div className="overline">{p.label}</div>
                   {p.id === "premium" && <Crown className="w-4 h-4" />}
