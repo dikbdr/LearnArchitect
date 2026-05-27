@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, EmailStr
 from emergentintegrations.llm.chat import LlmChat, UserMessage
 from emergentintegrations.llm.openai.text_to_speech import OpenAITextToSpeech
 from emergentintegrations.llm.openai.speech_to_text import OpenAISpeechToText
-from emergentintegrations.llm.gemeni.image_generation import GeminiImageGeneration
+from emergentintegrations.llm.openai.image_generation import OpenAIImageGeneration
 from emergentintegrations.payments.stripe.checkout import (
     StripeCheckout, CheckoutSessionRequest, CheckoutSessionResponse, CheckoutStatusResponse,
 )
@@ -196,7 +196,6 @@ class UpdateProfileIn(BaseModel):
 
 
 class VideoGenIn(BaseModel):
-    path_id: str
     voice: Optional[str] = "alloy"
 
 
@@ -522,7 +521,7 @@ async def generate_video(path_id: str, payload: VideoGenIn, user: dict = Depends
     modules = (p.get("content") or {}).get("modules") or []
     topic = p["topic"]
 
-    img_gen = GeminiImageGeneration(api_key=EMERGENT_LLM_KEY)
+    img_gen = OpenAIImageGeneration(api_key=EMERGENT_LLM_KEY)
     tts = OpenAITextToSpeech(api_key=EMERGENT_LLM_KEY)
 
     slides = []
@@ -535,13 +534,13 @@ async def generate_video(path_id: str, payload: VideoGenIn, user: dict = Depends
 
         # Image prompt
         img_prompt = (
-            f"Educational slide illustration for the topic '{topic}'. Module '{title}'. "
-            f"Style: soft pastel colors, neo-brutalist composition with thick black outlines and a friendly geometric feel. "
-            f"Include abstract icons relating to: {summary}. No text labels."
+            f"Educational slide illustration for the topic '{topic}'. Module: '{title}'. "
+            f"Style: soft pastel colors (butter yellow, mint, lavender, peach), neo-brutalist composition with thick black outlines, friendly geometric shapes. "
+            f"Theme: {summary}. No text labels, illustration only."
         )
         # Generate image
         try:
-            imgs = await img_gen.generate_images(prompt=img_prompt, model="imagen-3.0-generate-002", number_of_images=1)
+            imgs = await img_gen.generate_images(prompt=img_prompt, model="gpt-image-1", number_of_images=1, quality="low")
             img_bytes = imgs[0] if imgs else None
         except Exception as e:
             logger.warning("Image gen failed for slide %s: %s", mi, e)
@@ -680,7 +679,9 @@ async def voice_transcribe(file: UploadFile = File(...), user: dict = Depends(ge
     tmp_path.write_bytes(raw)
     try:
         stt = OpenAISpeechToText(api_key=EMERGENT_LLM_KEY)
-        result = await stt.transcribe(file=str(tmp_path), model="whisper-1", response_format="json")
+        # Open as binary file — litellm/OpenAI client expects bytes/IOBase, not a str path
+        with open(tmp_path, "rb") as fh:
+            result = await stt.transcribe(file=fh, model="whisper-1", response_format="json")
         # litellm transcription returns object with .text
         text = getattr(result, "text", None) or (result.get("text") if isinstance(result, dict) else str(result))
         return {"text": text or ""}
@@ -930,7 +931,7 @@ async def on_startup():
     await db.payment_transactions.create_index("session_id", unique=True)
     await db.chat_messages.create_index([("user_id", 1), ("session_id", 1), ("created_at", 1)])
 
-    # Seed admin
+    # Seed admin — always set canonical fields so migrations can't downgrade
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@learn.ai").lower()
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
     existing = await db.users.find_one({"email": admin_email})
@@ -941,11 +942,17 @@ async def on_startup():
             "plan": "premium", "path_credits": 999, "voice_pref": "alloy",
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
-    elif not verify_password(admin_password, existing["password_hash"]):
-        await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}})
+    else:
+        admin_updates: Dict[str, Any] = {"role": "admin", "plan": "premium", "path_credits": 999}
+        if not verify_password(admin_password, existing["password_hash"]):
+            admin_updates["password_hash"] = hash_password(admin_password)
+        await db.users.update_one({"email": admin_email}, {"$set": admin_updates})
 
-    # Migrate existing users without plan/credits
-    await db.users.update_many({"plan": {"$exists": False}}, {"$set": {"plan": "free", "path_credits": 1, "voice_pref": "alloy"}})
+    # Migrate existing users (skip admin so we don't ever downgrade)
+    await db.users.update_many(
+        {"plan": {"$exists": False}, "email": {"$ne": admin_email}},
+        {"$set": {"plan": "free", "path_credits": 1, "voice_pref": "alloy"}},
+    )
 
     # Start scheduler
     try:
