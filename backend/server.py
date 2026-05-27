@@ -16,7 +16,8 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Any, Dict
 
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr
@@ -43,6 +44,20 @@ JWT_ALGORITHM = "HS256"
 STRIPE_API_KEY = os.environ.get("STRIPE_API_KEY", "sk_test_emergent")
 SUPPORT_EMAIL = os.environ.get("SUPPORT_EMAIL", "gomixings@gmail.com")
 APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
+
+# Cookie security settings
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true").lower() == "true"
+COOKIE_SAMESITE = os.environ.get("COOKIE_SAMESITE", "lax").lower()
+COOKIE_MAX_AGE = 7 * 24 * 3600
+
+# CSRF
+CSRF_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+# Paths that legitimately can't carry our CSRF token (external callers / setup)
+CSRF_EXEMPT_PATHS = {
+    "/api/webhook/stripe",   # Stripe signs its own webhook
+    "/api/auth/login",       # user has no cookie yet
+    "/api/auth/register",    # user has no cookie yet
+}
 
 MEDIA_ROOT = ROOT_DIR / "media"
 (MEDIA_ROOT / "images").mkdir(parents=True, exist_ok=True)
@@ -78,6 +93,60 @@ def verify_password(p: str, h: str) -> bool:
 def create_access_token(user_id: str, email: str) -> str:
     payload = {"sub": user_id, "email": email, "exp": datetime.now(timezone.utc) + timedelta(days=7), "type": "access"}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def set_auth_cookies(response: Response, access_token: str) -> str:
+    """Set httpOnly access_token + JS-readable csrf_token cookies. Returns the csrf token."""
+    import secrets as _secrets
+    csrf = _secrets.token_urlsafe(32)
+    response.set_cookie(
+        "access_token", access_token,
+        httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE,
+        max_age=COOKIE_MAX_AGE, path="/",
+    )
+    response.set_cookie(
+        "csrf_token", csrf,
+        httponly=False,  # MUST be readable by JS for double-submit pattern
+        secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE,
+        max_age=COOKIE_MAX_AGE, path="/",
+    )
+    return csrf
+
+
+def clear_auth_cookies(response: Response):
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("csrf_token", path="/")
+
+
+class CSRFMiddleware(BaseHTTPMiddleware):
+    """Double-submit cookie CSRF protection.
+
+    For state-changing requests that authenticate via cookie, require an
+    X-CSRF-Token header that matches the csrf_token cookie value.
+
+    Requests using Bearer auth (no cookie) are exempt — they are API
+    callers, not browsers, and aren't vulnerable to CSRF.
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        if request.method in CSRF_SAFE_METHODS:
+            return await call_next(request)
+        if request.url.path in CSRF_EXEMPT_PATHS:
+            return await call_next(request)
+
+        # Only enforce when the caller is authenticating via the cookie.
+        access_cookie = request.cookies.get("access_token")
+        if not access_cookie:
+            return await call_next(request)
+
+        header = request.headers.get("X-CSRF-Token") or request.headers.get("x-csrf-token")
+        cookie = request.cookies.get("csrf_token")
+        if not header or not cookie or header != cookie:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "CSRF token missing or invalid. Refresh the page and try again."},
+            )
+        return await call_next(request)
 
 
 async def get_current_user(request: Request) -> dict:
@@ -235,7 +304,7 @@ async def register(payload: RegisterIn, request: Request, response: Response):
     }
     await db.users.insert_one(doc)
     token = create_access_token(user_id, email)
-    response.set_cookie("access_token", token, httponly=True, secure=False, samesite="lax", max_age=7 * 24 * 3600, path="/")
+    set_auth_cookies(response, token)
     # Welcome email (fire and forget)
     origin = str(request.headers.get("origin") or request.headers.get("referer") or "").rstrip("/").split("/api")[0]
     if not origin:
@@ -251,13 +320,13 @@ async def login(payload: LoginIn, response: Response):
     if not user or not verify_password(payload.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     token = create_access_token(user["id"], email)
-    response.set_cookie("access_token", token, httponly=True, secure=False, samesite="lax", max_age=7 * 24 * 3600, path="/")
+    set_auth_cookies(response, token)
     return {**public_user(user), "token": token}
 
 
 @api_router.post("/auth/logout")
 async def logout(response: Response):
-    response.delete_cookie("access_token", path="/")
+    clear_auth_cookies(response)
     return {"ok": True}
 
 
@@ -1256,14 +1325,19 @@ async def _send_weekly_summaries():
             logger.warning("Weekly summary failed for %s: %s", u.get("email"), e)
 
 
-# Include router & CORS
+# Include router & CORS / CSRF
 app.include_router(api_router)
+# Note: middleware runs in REVERSE order of registration.
+# We want CORS to run FIRST so preflights succeed before CSRF kicks in.
+# Register CSRF first, then CORS — execution order will be CORS → CSRF.
+app.add_middleware(CSRFMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
     allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-CSRF-Token"],
 )
 
 
