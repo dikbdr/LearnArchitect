@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import Navbar from "@/components/Navbar";
+import Footer from "@/components/Footer";
 import api, { formatApiErrorDetail } from "@/lib/api";
+import { useAuth } from "@/context/AuthContext";
 import { toast } from "sonner";
-import { Sparkles, Brain } from "lucide-react";
+import { Sparkles, Brain, Zap, ArrowRight } from "lucide-react";
 
 const LEVELS = ["Beginner", "Intermediate", "Advanced"];
 const FOCUS = [
@@ -16,6 +18,7 @@ const SAMPLE_TOPICS = ["Python", "AI Agents", "Cloud Computing", "Digital Market
 
 export default function Generator() {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [topic, setTopic] = useState("");
   const [level, setLevel] = useState("Beginner");
   const [model, setModel] = useState("gpt-5.2");
@@ -54,10 +57,15 @@ export default function Generator() {
   };
 
   return (
-    <div className="min-h-screen bg-paper">
+    <div className="min-h-screen bg-paper flex flex-col">
       <Navbar />
-      <main className="max-w-4xl mx-auto px-5 md:px-8 py-10">
-        <span className="overline">Generator</span>
+      <main className="flex-1 max-w-4xl mx-auto px-5 md:px-8 py-10 w-full">
+        <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+          <span className="overline">Generator</span>
+          <div className="brut-tag bg-lavender" data-testid="credits-tag">
+            <Zap className="w-3 h-3" /> {user?.path_credits ?? 0} credits left
+          </div>
+        </div>
         <h1 className="font-heading font-black tracking-tighter text-3xl md:text-5xl mt-1">
           What do you want to <span className="bg-butter px-2 border-2 border-ink shadow-brut inline-block rotate-[-1deg]">master?</span>
         </h1>
@@ -65,6 +73,16 @@ export default function Generator() {
           Tell us a topic. Choose a level and AI model. We'll generate a complete
           learning path with lessons, projects, resources, and a roadmap.
         </p>
+
+        {(user?.path_credits ?? 0) === 0 && (
+          <div className="brut-card p-5 bg-rose/30 mt-6" data-testid="no-credits-banner">
+            <div className="font-heading font-black text-lg">Out of credits</div>
+            <p className="text-sm mt-1">You've used all your learning path credits. Get more to keep building.</p>
+            <Link to="/pricing" className="brut-btn-primary mt-3 text-sm" data-testid="get-credits-btn">
+              <Sparkles className="w-4 h-4" /> Buy credits <ArrowRight className="w-4 h-4" />
+            </Link>
+          </div>
+        )}
 
         <form onSubmit={generate} className="mt-8 brut-card bg-white p-6 md:p-8 space-y-6">
           <div>

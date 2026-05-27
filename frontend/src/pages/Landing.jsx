@@ -1,6 +1,7 @@
 import React from "react";
 import { Link } from "react-router-dom";
 import Navbar from "@/components/Navbar";
+import Footer from "@/components/Footer";
 import { useAuth } from "@/context/AuthContext";
 import { ArrowRight, Sparkles, BookOpen, Trophy, Layers, Zap, CheckCircle2 } from "lucide-react";
 
@@ -169,12 +170,7 @@ export default function Landing() {
         </div>
       </section>
 
-      <footer className="border-t-2 border-ink py-10">
-        <div className="max-w-7xl mx-auto px-5 md:px-8 flex flex-wrap items-center justify-between gap-4">
-          <div className="font-heading font-black tracking-tight">LearnArchitect.</div>
-          <div className="text-sm text-ink/70">© {new Date().getFullYear()} — Built with care.</div>
-        </div>
-      </footer>
+      <Footer />
     </div>
   );
 }

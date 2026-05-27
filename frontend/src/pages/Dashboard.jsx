@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import Navbar from "@/components/Navbar";
+import Footer from "@/components/Footer";
 import api from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
-import { Plus, Trash2, Trophy, BookOpen, Clock } from "lucide-react";
+import { Plus, Trash2, Trophy, BookOpen, Clock, Zap } from "lucide-react";
 import { toast } from "sonner";
 
 const LEVEL_BG = {
@@ -47,9 +48,9 @@ export default function Dashboard() {
   const avgScore = paths.filter((p) => p.quiz_score != null).reduce((s, p, _, arr) => s + p.quiz_score / arr.length, 0);
 
   return (
-    <div className="min-h-screen bg-paper">
+    <div className="min-h-screen bg-paper flex flex-col">
       <Navbar />
-      <main className="max-w-7xl mx-auto px-5 md:px-8 py-10">
+      <main className="flex-1 max-w-7xl mx-auto px-5 md:px-8 py-10 w-full">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <span className="overline">Dashboard</span>
@@ -64,10 +65,17 @@ export default function Dashboard() {
         </div>
 
         {/* Stats */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-5 mt-8">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-5 mt-8">
           <div className="brut-card p-6 bg-white">
             <div className="flex items-center gap-2 overline"><BookOpen className="w-4 h-4" /> Paths</div>
             <div className="font-heading font-black text-4xl mt-1" data-testid="stat-paths">{paths.length}</div>
+          </div>
+          <div className="brut-card p-6 bg-lavender">
+            <div className="flex items-center gap-2 overline"><Zap className="w-4 h-4" /> Credits left</div>
+            <div className="font-heading font-black text-4xl mt-1" data-testid="stat-credits">{user?.path_credits ?? 0}</div>
+            {(user?.path_credits ?? 0) === 0 && (
+              <Link to="/pricing" className="text-xs font-bold underline mt-1 inline-block">Get more →</Link>
+            )}
           </div>
           <div className="brut-card p-6 bg-mint">
             <div className="flex items-center gap-2 overline"><Clock className="w-4 h-4" /> Lessons done</div>
@@ -130,6 +138,7 @@ export default function Dashboard() {
           )}
         </div>
       </main>
+      <Footer />
     </div>
   );
 }

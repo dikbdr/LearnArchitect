@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate, useParams, Link } from "react-router-dom";
 import Navbar from "@/components/Navbar";
+import Footer from "@/components/Footer";
+import VideoPlayer from "@/components/VideoPlayer";
+import ProjectSolutionModal from "@/components/ProjectSolutionModal";
 import api from "@/lib/api";
 import { toast } from "sonner";
 import {
   CheckCircle2, Circle, BookOpen, Wrench, Lightbulb, AlertTriangle, Trophy,
-  ListChecks, ArrowRight, Sparkles, MapPin, Library, ChevronLeft,
+  ListChecks, ArrowRight, Sparkles, MapPin, Library, ChevronLeft, Code,
 } from "lucide-react";
 
 const LEVEL_BG = { Beginner: "bg-mint", Intermediate: "bg-butter", Advanced: "bg-lavender" };
@@ -15,6 +18,8 @@ export default function PathView() {
   const navigate = useNavigate();
   const [path, setPath] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [solutionOpen, setSolutionOpen] = useState(false);
+  const [solutionProject, setSolutionProject] = useState({ index: 0, title: "" });
 
   useEffect(() => {
     (async () => {
@@ -224,6 +229,13 @@ export default function PathView() {
                       </ol>
                     </div>
                   )}
+                  <button
+                    onClick={() => { setSolutionProject({ index: pi, title: p.title }); setSolutionOpen(true); }}
+                    className="brut-btn bg-mint mt-4 text-sm"
+                    data-testid={`view-solution-${pi}`}
+                  >
+                    <Code className="w-4 h-4" /> View full solution
+                  </button>
                 </div>
               ))}
             </div>
@@ -285,6 +297,15 @@ export default function PathView() {
           </Link>
         </div>
       </main>
+      <Footer />
+      <ProjectSolutionModal
+        open={solutionOpen}
+        onClose={() => setSolutionOpen(false)}
+        pathId={path.id}
+        projectIndex={solutionProject.index}
+        projectTitle={solutionProject.title}
+        model={path.model}
+      />
     </div>
   );
 }

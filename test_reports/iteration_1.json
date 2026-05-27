@@ -1,0 +1,85 @@
+{
+  "summary": "Backend-only testing for LearnArchitect SaaS. Ran 30-test pytest suite covering auth, paths, quizzes, projects, chat (text+voice), payments, plans, profile, media, credit enforcement, and Mongo persistence. 29 passed, 1 skipped (video gen — proxy 502; deeper inspection of backend logs shows it actually runs but image generation fails internally). Surfaced 5 backend bugs of varying severity; biggest are Gemini image-gen authentication failure (all slide images come back as null), Whisper voice transcription bug (`file=str` passed to OpenAI client which expects bytes/IOBase), and admin plan/credits being overwritten on startup migration.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/paths/{id}/video/generate",
+        "issue": "Gemini image generation returns 400 INVALID_ARGUMENT 'API key not valid'. Code uses `GeminiImageGeneration(api_key=EMERGENT_LLM_KEY)` but Gemini rejects the Emergent key. Every slide is created with image_url=null. Audio (OpenAI TTS) works. Verified in backend logs: 'Image gen failed for slide 0..4: 400 INVALID_ARGUMENT ... API_KEY_INVALID'.",
+        "priority": "CRITICAL"
+      },
+      {
+        "endpoint": "POST /api/chat/voice/transcribe",
+        "issue": "Server passes `file=str(tmp_path)` to `OpenAISpeechToText.transcribe`, but litellm/OpenAI client requires bytes, IOBase, PathLike or tuple. Backend logs: 'Expected entry at `file` to be bytes... but received <class str> instead'. Endpoint returns 502 for any real audio upload. Fix: open the file (`with open(tmp_path, 'rb') as f`) and pass the file object, OR pass a tuple `(filename, bytes, mimetype)`.",
+        "priority": "CRITICAL"
+      },
+      {
+        "endpoint": "startup seed_admin / migration",
+        "issue": "Admin user `admin@learn.ai` is reported as plan='free', path_credits=1 (NOT premium/999). Root cause: `update_many({plan: {$exists: false}}, {$set: {plan:'free', path_credits:1}})` runs AFTER seed_admin block, but the seed block only inserts a new admin when missing or updates the password — it never re-asserts plan/credits. So if admin existed before plan field was added (or was created without these fields), migration overwrites admin to free. Fix: either exclude admin email from the migration, or in the seed block always `$set: {plan:'premium', path_credits:999, role:'admin'}` on existing admin.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "All email-triggering endpoints (register, premium contact, receipts, reminders)",
+        "issue": "Resend account is in sandbox/testing mode — only allows sending to `gomixings@gmail.com`. All other recipients (test+*, vid+*, real users) fail with 403 from Resend. Welcome emails for ANY new user fail. The endpoints still return 200 because email send is best-effort/background, but no user actually receives email. Action: verify a domain at resend.com/domains and change SENDER_EMAIL away from `onboarding@resend.dev`."
+      },
+      {
+        "endpoint": "POST /api/paths/generate",
+        "issue": "Intermittent proxy 502 (~10% in tests) on slow LLM responses. Backend actually completes the work (path is persisted and credit decremented), but client gets 502. UI/tests must defensively check `/api/paths` after a 502. Action: stream a heartbeat or return faster (smaller prompt) or move generation to a job queue."
+      },
+      {
+        "endpoint": "POST /api/paths/{id}/video/generate",
+        "issue": "Body model `VideoGenIn.path_id` is required AND the URL has `{path_id}` — redundant. If client omits body.path_id (relying on URL) → 422. Cleaner: drop path_id from body model or make it Optional and ignored."
+      },
+      {
+        "endpoint": "PATCH /api/profile",
+        "issue": "Invalid voice_pref is silently ignored (returns 200, value unchanged). Acceptable but consider returning 400 to be loud about bad input."
+      },
+      {
+        "endpoint": "GET /api/payments/status/{session_id}",
+        "issue": "Correctly returns credits_added=false for unpaid sessions and does NOT add credits — verified. No bug; noting that the response field `credits_added` is computed as `status.payment_status == 'paid'` (a boolean of will-be-credited) rather than the persisted tx flag — slightly misleading naming but functional."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_learning_architect.py",
+    "/app/backend/tests/pytest.ini",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Fix Gemini image generation: the EMERGENT_LLM_KEY is being rejected by Google. Either use a valid Gemini key, or switch to Emergent's image-gen wrapper that accepts the Emergent key.",
+    "Fix voice transcribe: open the temp file in binary mode and pass the file object/bytes to OpenAISpeechToText.transcribe (current code passes a string path which litellm/OpenAI client rejects).",
+    "Repair admin seed: in the startup hook, always upsert admin's plan='premium' and path_credits=999 (and role='admin') so the subsequent migration cannot demote it. Easiest: change `update_many({plan: {$exists: false}}, ...)` to exclude admin email, AND add `$set: {plan:'premium', path_credits:999}` to existing-admin branch.",
+    "Configure Resend with a verified domain and update SENDER_EMAIL — currently only the support address receives emails.",
+    "Consider removing redundant `path_id` from VideoGenIn body model (already in URL).",
+    "Investigate proxy/ingress timeout on /paths/generate (502 ~10%); maybe lower model max_tokens or move to background job."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 974 lines — should be split into routers (auth.py, paths.py, quiz.py, chat.py, payments.py, media.py, scheduler.py).",
+    "Order of operations in startup: admin seed runs BEFORE migration update_many({plan: {$exists: false}}). If admin was seeded WITHOUT plan field at some point (older schema), migration silently downgrades it. Defensive seeding (always $set canonical fields) is safer.",
+    "GeminiImageGeneration is constructed with `api_key=EMERGENT_LLM_KEY` — that's the wrong key for direct Google APIs.",
+    "voice_transcribe writes to tempfile.gettempdir() but passes str path, not file object — incompatible with current litellm.",
+    "No try/finally around `await chat.send_message` to avoid leaking credit decrement on partial failures — but currently decrement is AFTER insert, so OK.",
+    "`/api/payments/status/{session_id}`: `credits_added` in response is derived from `status.payment_status == 'paid'`, not from the persisted `credits_added` flag. If the polling endpoint is hit twice for a paid session, second call still reports credits_added=true (correct) but does NOT re-credit (idempotency works via `tx.get('credits_added', False)` check). Naming could be clearer."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_learning_architect.py (new)",
+    "/app/backend/tests/pytest.ini (new)"
+  ],
+  "success_rate": {
+    "backend": "29/30 hard-passed (96.7%); 1 skipped due to upstream image-gen auth failure (a real backend bug, not a test issue)",
+    "frontend": "N/A (skipped per request)"
+  },
+  "test_credentials": "Admin: admin@learn.ai / admin123 — but currently downgraded to plan=free, credits=1 due to migration bug (see issues). Test user created per run: test+{timestamp}@learn.ai / test123.",
+  "seed_data_creation": "Each pytest run creates: 1 fresh user (test+{ts}@learn.ai), 1 learning_path (Python basics, deleted at end of run), 1 quiz, 1 project_solution, 1 chat session, 1 payment_transaction (stripe 'open'), 1 premium_inquiry. Admin name was changed to 'Admin Updated' and voice_pref to 'nova' during profile test — consider resetting if needed.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "main_agent_can_self_test": false,
+  "context_for_next_testing_agent": "Pytest suite at /app/backend/tests/test_learning_architect.py is reusable. Suite handles proxy 502 on /paths/generate by checking /paths post-call. Video gen test self-skips on upstream 502. To re-verify video after main agent's fix: rerun TestVideo, but BEWARE — a path must exist before TestVideo runs; run via full suite or use admin's existing paths. The fresh_user_session fixture uses time.time() so each run creates a new user. Resend will only succeed to gomixings@gmail.com until a domain is verified.",
+  "rca of the issue": "1) Image gen: code calls Google Gemini directly with the Emergent LLM key as API key — Gemini rejects it with API_KEY_INVALID. Either use a real Google key or use an Emergent-provided image wrapper that handles auth translation. 2) Voice transcribe: latest openai/litellm SDK requires `file` arg to be bytes/IOBase/PathLike-tuple, not a string path; server passes the str path. 3) Admin plan: startup migration `update_many({plan:{$exists:false}}, {$set:{plan:'free'}})` runs against an admin row that exists but is missing the plan field — silently downgrades admin. Reproduction: drop the plan field from admin doc in Mongo, restart backend, then login as admin → plan=free."
+}

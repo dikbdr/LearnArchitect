@@ -1,7 +1,7 @@
 import React from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
-import { GraduationCap, LogOut, LayoutDashboard, Sparkles } from "lucide-react";
+import { GraduationCap, LogOut, LayoutDashboard, Sparkles, CreditCard, User } from "lucide-react";
 
 export default function Navbar() {
   const { user, logout } = useAuth();
@@ -29,10 +29,19 @@ export default function Navbar() {
                 to="/dashboard"
                 data-testid="nav-dashboard-link"
                 className={({ isActive }) =>
-                  `hidden sm:inline-flex brut-btn-ghost text-sm py-2 px-3 ${isActive ? "bg-mint" : ""}`
+                  `hidden md:inline-flex brut-btn-ghost text-sm py-2 px-3 ${isActive ? "bg-mint" : ""}`
                 }
               >
                 <LayoutDashboard className="w-4 h-4" /> Dashboard
+              </NavLink>
+              <NavLink
+                to="/pricing"
+                data-testid="nav-pricing-link"
+                className={({ isActive }) =>
+                  `hidden sm:inline-flex brut-btn-ghost text-sm py-2 px-3 ${isActive ? "bg-lavender" : ""}`
+                }
+              >
+                <CreditCard className="w-4 h-4" /> Pricing
               </NavLink>
               <NavLink
                 to="/generate"
@@ -41,12 +50,20 @@ export default function Navbar() {
                   `brut-btn-primary text-sm py-2 px-3 ${isActive ? "bg-mint" : ""}`
                 }
               >
-                <Sparkles className="w-4 h-4" /> New Path
+                <Sparkles className="w-4 h-4" /> New
+              </NavLink>
+              <NavLink
+                to="/profile"
+                data-testid="nav-profile-link"
+                className="brut-btn-ghost text-sm py-2 px-2"
+                title="Profile"
+              >
+                <User className="w-4 h-4" />
               </NavLink>
               <button
                 onClick={handleLogout}
                 data-testid="nav-logout-btn"
-                className="brut-btn-ghost text-sm py-2 px-3"
+                className="brut-btn-ghost text-sm py-2 px-2"
                 title="Logout"
               >
                 <LogOut className="w-4 h-4" />
@@ -54,6 +71,9 @@ export default function Navbar() {
             </>
           ) : (
             <>
+              <Link to="/pricing" data-testid="nav-pricing-link-guest" className="hidden sm:inline-flex brut-btn-ghost text-sm py-2 px-3">
+                Pricing
+              </Link>
               <Link to="/login" data-testid="nav-login-link" className="brut-btn-ghost text-sm py-2 px-3">
                 Log in
               </Link>

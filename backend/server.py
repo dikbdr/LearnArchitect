@@ -6,68 +6,89 @@ load_dotenv(ROOT_DIR / ".env")
 
 import os
 import json
+import base64
 import logging
 import uuid
+import asyncio
+import tempfile
 import bcrypt
 import jwt
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Any, Dict
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, status
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Form
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr
 
 from emergentintegrations.llm.chat import LlmChat, UserMessage
+from emergentintegrations.llm.openai.text_to_speech import OpenAITextToSpeech
+from emergentintegrations.llm.openai.speech_to_text import OpenAISpeechToText
+from emergentintegrations.llm.gemeni.image_generation import GeminiImageGeneration
+from emergentintegrations.payments.stripe.checkout import (
+    StripeCheckout, CheckoutSessionRequest, CheckoutSessionResponse, CheckoutStatusResponse,
+)
 
+import emails_svc
 
 # -------- Setup --------
 mongo_url = os.environ["MONGO_URL"]
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ["DB_NAME"]]
+mongo_client = AsyncIOMotorClient(mongo_url)
+db = mongo_client[os.environ["DB_NAME"]]
 
 EMERGENT_LLM_KEY = os.environ["EMERGENT_LLM_KEY"]
 JWT_SECRET = os.environ["JWT_SECRET"]
 JWT_ALGORITHM = "HS256"
+STRIPE_API_KEY = os.environ.get("STRIPE_API_KEY", "sk_test_emergent")
+SUPPORT_EMAIL = os.environ.get("SUPPORT_EMAIL", "gomixings@gmail.com")
+APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
 
-app = FastAPI(title="AI Learning Architect")
+MEDIA_ROOT = ROOT_DIR / "media"
+(MEDIA_ROOT / "images").mkdir(parents=True, exist_ok=True)
+(MEDIA_ROOT / "audio").mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="LearnArchitect API")
 api_router = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 
+# -------- Plan config --------
+PLANS = {
+    "free":     {"id": "free",     "label": "Free",     "credits": 1,  "price": 0.0,  "stripe_amount": None},
+    "basic":    {"id": "basic",    "label": "Basic",    "credits": 6,  "price": 5.0,  "stripe_amount": 5.0},
+    "standard": {"id": "standard", "label": "Standard", "credits": 20, "price": 15.0, "stripe_amount": 15.0},
+    "premium":  {"id": "premium",  "label": "Premium",  "credits": 999,"price": None, "stripe_amount": None},
+}
+
+
 # -------- Helpers --------
-def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+def hash_password(p: str) -> str:
+    return bcrypt.hashpw(p.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
-def verify_password(plain: str, hashed: str) -> bool:
-    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+def verify_password(p: str, h: str) -> bool:
+    return bcrypt.checkpw(p.encode("utf-8"), h.encode("utf-8"))
 
 
 def create_access_token(user_id: str, email: str) -> str:
-    payload = {
-        "sub": user_id,
-        "email": email,
-        "exp": datetime.now(timezone.utc) + timedelta(days=7),
-        "type": "access",
-    }
+    payload = {"sub": user_id, "email": email, "exp": datetime.now(timezone.utc) + timedelta(days=7), "type": "access"}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
 async def get_current_user(request: Request) -> dict:
     token = request.cookies.get("access_token")
     if not token:
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:]
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:]
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        if payload.get("type") != "access":
-            raise HTTPException(status_code=401, detail="Invalid token type")
         user = await db.users.find_one({"id": payload["sub"]})
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
@@ -81,32 +102,34 @@ async def get_current_user(request: Request) -> dict:
 
 
 def model_for(name: str):
-    """Map a user-friendly model selection to provider + model id."""
-    mapping = {
-        "gpt-5.2": ("openai", "gpt-5.2"),
-        "claude-sonnet-4.5": ("anthropic", "claude-sonnet-4-5-20250929"),
-        "gemini-3-pro": ("gemini", "gemini-3.1-pro-preview"),
-    }
-    return mapping.get(name, ("openai", "gpt-5.2"))
+    return {
+        "gpt-5.2":            ("openai",    "gpt-5.2"),
+        "claude-sonnet-4.5":  ("anthropic", "claude-sonnet-4-5-20250929"),
+        "gemini-3-pro":       ("gemini",    "gemini-3.1-pro-preview"),
+    }.get(name, ("openai", "gpt-5.2"))
 
 
 def extract_json(text: str) -> Any:
-    """Strip code fences and parse JSON."""
     t = text.strip()
     if t.startswith("```"):
-        # remove opening fence (e.g. ```json\n)
-        first_newline = t.find("\n")
-        if first_newline != -1:
-            t = t[first_newline + 1:]
+        nl = t.find("\n")
+        if nl != -1:
+            t = t[nl + 1:]
         if t.endswith("```"):
             t = t[:-3]
         t = t.strip()
-    # find first { and last }
-    start = t.find("{")
-    end = t.rfind("}")
-    if start != -1 and end != -1:
-        t = t[start:end + 1]
+    s, e = t.find("{"), t.rfind("}")
+    if s != -1 and e != -1:
+        t = t[s:e + 1]
     return json.loads(t)
+
+
+def public_user(u: dict) -> dict:
+    return {
+        "id": u["id"], "email": u["email"], "name": u["name"], "role": u.get("role", "user"),
+        "plan": u.get("plan", "free"), "path_credits": u.get("path_credits", 1),
+        "voice_pref": u.get("voice_pref", "alloy"),
+    }
 
 
 # -------- Models --------
@@ -121,18 +144,11 @@ class LoginIn(BaseModel):
     password: str
 
 
-class UserOut(BaseModel):
-    id: str
-    email: EmailStr
-    name: str
-    role: str = "user"
-
-
 class GeneratePathIn(BaseModel):
     topic: str = Field(min_length=2, max_length=120)
-    level: str  # Beginner | Intermediate | Advanced
+    level: str
     model: str = "gpt-5.2"
-    focus: str = "both"  # theory | practical | both
+    focus: str = "both"
     include_projects: bool = True
 
 
@@ -153,26 +169,62 @@ class SubmitQuizIn(BaseModel):
     answers: List[int]
 
 
-# -------- Auth Routes --------
+class ProjectSolutionIn(BaseModel):
+    path_id: str
+    project_index: int
+    model: str = "gpt-5.2"
+
+
+class CheckoutIn(BaseModel):
+    plan: str  # basic | standard
+    origin: str
+
+
+class ChatIn(BaseModel):
+    message: str
+    session_id: Optional[str] = None
+    path_id: Optional[str] = None
+
+
+class PremiumContactIn(BaseModel):
+    message: str = Field(min_length=5, max_length=2000)
+
+
+class UpdateProfileIn(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    voice_pref: Optional[str] = None
+
+
+class VideoGenIn(BaseModel):
+    path_id: str
+    voice: Optional[str] = "alloy"
+
+
+# ==========================================================
+# AUTH ROUTES
+# ==========================================================
 @api_router.post("/auth/register")
-async def register(payload: RegisterIn, response: Response):
+async def register(payload: RegisterIn, request: Request, response: Response):
     email = payload.email.lower()
-    existing = await db.users.find_one({"email": email})
-    if existing:
+    if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="Email already registered")
     user_id = str(uuid.uuid4())
     doc = {
-        "id": user_id,
-        "email": email,
-        "name": payload.name,
+        "id": user_id, "email": email, "name": payload.name,
         "password_hash": hash_password(payload.password),
-        "role": "user",
+        "role": "user", "plan": "free", "path_credits": PLANS["free"]["credits"],
+        "voice_pref": "alloy",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.users.insert_one(doc)
     token = create_access_token(user_id, email)
     response.set_cookie("access_token", token, httponly=True, secure=False, samesite="lax", max_age=7 * 24 * 3600, path="/")
-    return {"id": user_id, "email": email, "name": payload.name, "role": "user", "token": token}
+    # Welcome email (fire and forget)
+    origin = str(request.headers.get("origin") or request.headers.get("referer") or "").rstrip("/").split("/api")[0]
+    if not origin:
+        origin = f"{request.url.scheme}://{request.url.netloc}"
+    asyncio.create_task(emails_svc.send_welcome(email, payload.name, origin))
+    return {**public_user(doc), "token": token}
 
 
 @api_router.post("/auth/login")
@@ -183,13 +235,7 @@ async def login(payload: LoginIn, response: Response):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     token = create_access_token(user["id"], email)
     response.set_cookie("access_token", token, httponly=True, secure=False, samesite="lax", max_age=7 * 24 * 3600, path="/")
-    return {
-        "id": user["id"],
-        "email": user["email"],
-        "name": user["name"],
-        "role": user.get("role", "user"),
-        "token": token,
-    }
+    return {**public_user(user), "token": token}
 
 
 @api_router.post("/auth/logout")
@@ -200,10 +246,25 @@ async def logout(response: Response):
 
 @api_router.get("/auth/me")
 async def me(user: dict = Depends(get_current_user)):
-    return {"id": user["id"], "email": user["email"], "name": user["name"], "role": user.get("role", "user")}
+    return public_user(user)
 
 
-# -------- Learning Path Routes --------
+@api_router.patch("/profile")
+async def update_profile(payload: UpdateProfileIn, user: dict = Depends(get_current_user)):
+    updates: Dict[str, Any] = {}
+    if payload.name:
+        updates["name"] = payload.name
+    if payload.voice_pref and payload.voice_pref in OpenAITextToSpeech.VOICES:
+        updates["voice_pref"] = payload.voice_pref
+    if updates:
+        await db.users.update_one({"id": user["id"]}, {"$set": updates})
+    refreshed = await db.users.find_one({"id": user["id"]})
+    return public_user(refreshed)
+
+
+# ==========================================================
+# LEARNING PATH ROUTES
+# ==========================================================
 SYS_PATH = """You are an expert AI Learning Architect.
 Given a TOPIC and LEVEL, produce a comprehensive learning path as STRICT JSON only.
 Be practical, friendly, beginner-respectful. Use plain text (no markdown) inside fields.
@@ -212,74 +273,44 @@ REQUIRED JSON SHAPE (return ONLY this JSON, no commentary):
 {
   "topic": "string",
   "level": "Beginner|Intermediate|Advanced",
-  "overview": {
-    "what": "1-2 sentences describing the topic",
-    "why": "Why this matters today",
-    "applications": ["app1", "app2", "app3"]
-  },
+  "overview": {"what":"...", "why":"...", "applications":["...","...","..."]},
   "modules": [
-     {
-       "key": "module-1",
-       "title": "Module title",
-       "summary": "1-2 sentence summary",
-       "key_terms": ["term1", "term2"],
-       "lessons": [
-          {"key":"m1-l1","title":"Lesson title","explanation":"3-5 sentences clear explanation","example":"concrete example"}
-       ],
-       "exercise": "A short hands-on exercise"
-     }
+     {"key":"module-1","title":"...","summary":"...","key_terms":["..."],
+      "lessons":[{"key":"m1-l1","title":"...","explanation":"3-5 sentences","example":"concrete example"}],
+      "exercise":"hands-on exercise"}
   ],
   "projects": [
-    {
-      "title": "Project title",
-      "description": "1-2 sentences",
-      "features": ["feature1","feature2"],
-      "tools": ["tool1","tool2"],
-      "steps": ["step1","step2","step3"]
-    }
+    {"title":"...","description":"...","features":["..."],"tools":["..."],"steps":["..."]}
   ],
   "resources": {
-    "cheatsheet": ["tip1","tip2","tip3"],
-    "tools": ["tool1","tool2"],
-    "libraries": ["lib1","lib2"],
-    "best_practices": ["bp1","bp2"],
-    "mistakes_to_avoid": ["m1","m2"]
+    "cheatsheet":["..."],"tools":["..."],"libraries":["..."],
+    "best_practices":["..."],"mistakes_to_avoid":["..."]
   },
   "roadmap": [
-    {"stage":"Beginner","goals":["g1","g2"]},
-    {"stage":"Intermediate","goals":["g1","g2"]},
-    {"stage":"Advanced","goals":["g1","g2"]},
-    {"stage":"Mastery","goals":["g1","g2"]}
+    {"stage":"Beginner","goals":["..."]},
+    {"stage":"Intermediate","goals":["..."]},
+    {"stage":"Advanced","goals":["..."]},
+    {"stage":"Mastery","goals":["..."]}
   ]
 }
 
-Guidance:
-- 4-6 modules, each with 3-5 lessons.
-- 3-5 projects appropriate to the LEVEL.
-- Lessons must be progressive.
-- Output ONLY JSON. No prose, no markdown fences.
+Guidance: 4-6 modules each with 3-5 lessons, 3-5 projects, progressive lessons. Output ONLY JSON.
 """
 
 
 @api_router.post("/paths/generate")
 async def generate_path(payload: GeneratePathIn, user: dict = Depends(get_current_user)):
-    provider, model_id = model_for(payload.model)
-    session_id = f"path-{uuid.uuid4()}"
-    chat = LlmChat(
-        api_key=EMERGENT_LLM_KEY,
-        session_id=session_id,
-        system_message=SYS_PATH,
-    ).with_model(provider, model_id)
+    # Enforce credit
+    credits = int(user.get("path_credits", 0))
+    if credits <= 0:
+        raise HTTPException(status_code=402, detail="No path credits remaining. Upgrade your plan to continue.")
 
-    user_prompt = (
-        f"TOPIC: {payload.topic}\n"
-        f"LEVEL: {payload.level}\n"
-        f"FOCUS: {payload.focus}\n"
-        f"INCLUDE_PROJECTS: {payload.include_projects}\n"
-        "Return the JSON now."
-    )
+    provider, model_id = model_for(payload.model)
+    chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=f"path-{uuid.uuid4()}", system_message=SYS_PATH).with_model(provider, model_id)
+    prompt = (f"TOPIC: {payload.topic}\nLEVEL: {payload.level}\nFOCUS: {payload.focus}\n"
+              f"INCLUDE_PROJECTS: {payload.include_projects}\nReturn the JSON now.")
     try:
-        raw = await chat.send_message(UserMessage(text=user_prompt))
+        raw = await chat.send_message(UserMessage(text=prompt))
         data = extract_json(raw)
     except Exception as e:
         logger.exception("Path generation failed")
@@ -287,44 +318,36 @@ async def generate_path(payload: GeneratePathIn, user: dict = Depends(get_curren
 
     path_id = str(uuid.uuid4())
     doc = {
-        "id": path_id,
-        "user_id": user["id"],
-        "topic": payload.topic,
-        "level": payload.level,
-        "focus": payload.focus,
-        "model": payload.model,
-        "content": data,
-        "completed_lessons": [],
-        "quiz_score": None,
+        "id": path_id, "user_id": user["id"], "topic": payload.topic, "level": payload.level,
+        "focus": payload.focus, "model": payload.model, "content": data,
+        "completed_lessons": [], "quiz_score": None,
+        "project_solutions": {},  # { project_index_str: solution_dict }
+        "video_slides": None,
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "last_activity_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.learning_paths.insert_one(doc)
+    # Decrement credit
+    await db.users.update_one({"id": user["id"]}, {"$inc": {"path_credits": -1}})
     doc.pop("_id", None)
     return doc
 
 
 @api_router.get("/paths")
 async def list_paths(user: dict = Depends(get_current_user)):
-    cursor = db.learning_paths.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1)
+    cursor = db.learning_paths.find({"user_id": user["id"]}, {"_id": 0, "content": 1, "id": 1, "topic": 1, "level": 1, "model": 1, "created_at": 1, "completed_lessons": 1, "quiz_score": 1}).sort("created_at", -1)
     items = await cursor.to_list(200)
-    # return summary list
-    summary = []
+    out = []
     for p in items:
-        content = p.get("content", {}) or {}
-        modules = content.get("modules", []) or []
-        total_lessons = sum(len(m.get("lessons", []) or []) for m in modules)
-        done = len(p.get("completed_lessons", []) or [])
-        summary.append({
-            "id": p["id"],
-            "topic": p["topic"],
-            "level": p["level"],
-            "model": p.get("model"),
-            "created_at": p.get("created_at"),
-            "total_lessons": total_lessons,
-            "completed_lessons": done,
+        modules = (p.get("content") or {}).get("modules") or []
+        total = sum(len(m.get("lessons", []) or []) for m in modules)
+        done = len(p.get("completed_lessons") or [])
+        out.append({
+            "id": p["id"], "topic": p["topic"], "level": p["level"], "model": p.get("model"),
+            "created_at": p.get("created_at"), "total_lessons": total, "completed_lessons": done,
             "quiz_score": p.get("quiz_score"),
         })
-    return summary
+    return out
 
 
 @api_router.get("/paths/{path_id}")
@@ -349,37 +372,26 @@ async def toggle_lesson(payload: ToggleLessonIn, user: dict = Depends(get_curren
     p = await db.learning_paths.find_one({"id": payload.path_id, "user_id": user["id"]})
     if not p:
         raise HTTPException(404, "Path not found")
-    completed = set(p.get("completed_lessons", []) or [])
+    completed = set(p.get("completed_lessons") or [])
     if payload.completed:
         completed.add(payload.lesson_key)
     else:
         completed.discard(payload.lesson_key)
     await db.learning_paths.update_one(
         {"id": payload.path_id, "user_id": user["id"]},
-        {"$set": {"completed_lessons": list(completed)}},
+        {"$set": {"completed_lessons": list(completed), "last_activity_at": datetime.now(timezone.utc).isoformat()}},
     )
     return {"ok": True, "completed_lessons": list(completed)}
 
 
-# -------- Quiz Routes --------
+# ==========================================================
+# QUIZ ROUTES
+# ==========================================================
 SYS_QUIZ = """You are a quiz creator.
 Generate a 6-question multiple-choice quiz for the given TOPIC and LEVEL.
 Return STRICT JSON only:
-{
-  "questions": [
-    {
-      "q": "question text",
-      "options": ["A","B","C","D"],
-      "correct": 0,
-      "explanation": "1-2 sentences why correct"
-    }
-  ]
-}
-Rules:
-- 6 questions exactly.
-- "correct" is the 0-indexed index of the correct option in options array.
-- 4 options per question.
-- Output ONLY JSON.
+{"questions":[{"q":"...","options":["A","B","C","D"],"correct":0,"explanation":"..."}]}
+Rules: 6 questions exactly, "correct" is 0-indexed, 4 options per question. Output ONLY JSON.
 """
 
 
@@ -389,51 +401,28 @@ async def generate_quiz(payload: GenerateQuizIn, user: dict = Depends(get_curren
     if not p:
         raise HTTPException(404, "Path not found")
 
-    # If quiz already exists, return it
     existing = await db.quizzes.find_one({"path_id": payload.path_id, "user_id": user["id"]}, {"_id": 0})
     if existing:
-        # return without leaking correct answer keys? Keep correct hidden until submit
-        return {
-            "id": existing["id"],
-            "path_id": existing["path_id"],
-            "questions": [
-                {"q": q["q"], "options": q["options"]} for q in existing["questions"]
-            ],
-            "last_score": existing.get("last_score"),
-        }
+        return {"id": existing["id"], "path_id": existing["path_id"],
+                "questions": [{"q": q["q"], "options": q["options"]} for q in existing["questions"]],
+                "last_score": existing.get("last_score")}
 
     provider, model_id = model_for(payload.model)
-    session_id = f"quiz-{uuid.uuid4()}"
-    chat = LlmChat(
-        api_key=EMERGENT_LLM_KEY,
-        session_id=session_id,
-        system_message=SYS_QUIZ,
-    ).with_model(provider, model_id)
-
-    prompt = f"TOPIC: {p['topic']}\nLEVEL: {payload.level}\nGenerate the JSON now."
+    chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=f"quiz-{uuid.uuid4()}", system_message=SYS_QUIZ).with_model(provider, model_id)
     try:
-        raw = await chat.send_message(UserMessage(text=prompt))
+        raw = await chat.send_message(UserMessage(text=f"TOPIC: {p['topic']}\nLEVEL: {payload.level}\nGenerate the JSON now."))
         data = extract_json(raw)
     except Exception as e:
         logger.exception("Quiz generation failed")
         raise HTTPException(status_code=502, detail=f"Generation failed: {e}")
 
     quiz_id = str(uuid.uuid4())
-    doc = {
-        "id": quiz_id,
-        "path_id": payload.path_id,
-        "user_id": user["id"],
-        "questions": data.get("questions", []),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "last_score": None,
-    }
+    doc = {"id": quiz_id, "path_id": payload.path_id, "user_id": user["id"],
+           "questions": data.get("questions", []), "last_score": None,
+           "created_at": datetime.now(timezone.utc).isoformat()}
     await db.quizzes.insert_one(doc)
-    return {
-        "id": quiz_id,
-        "path_id": payload.path_id,
-        "questions": [{"q": q["q"], "options": q["options"]} for q in doc["questions"]],
-        "last_score": None,
-    }
+    return {"id": quiz_id, "path_id": payload.path_id,
+            "questions": [{"q": q["q"], "options": q["options"]} for q in doc["questions"]], "last_score": None}
 
 
 @api_router.post("/quiz/submit")
@@ -448,31 +437,419 @@ async def submit_quiz(payload: SubmitQuizIn, user: dict = Depends(get_current_us
     results = []
     correct_count = 0
     for i, q in enumerate(questions):
-        is_correct = int(payload.answers[i]) == int(q["correct"])
-        if is_correct:
+        ok = int(payload.answers[i]) == int(q["correct"])
+        if ok:
             correct_count += 1
-        results.append({
-            "q": q["q"],
-            "options": q["options"],
-            "user_answer": payload.answers[i],
-            "correct": q["correct"],
-            "is_correct": is_correct,
-            "explanation": q.get("explanation", ""),
-        })
+        results.append({"q": q["q"], "options": q["options"], "user_answer": payload.answers[i],
+                        "correct": q["correct"], "is_correct": ok, "explanation": q.get("explanation", "")})
     score = round((correct_count / len(questions)) * 100)
-    await db.quizzes.update_one(
-        {"id": quiz["id"]}, {"$set": {"last_score": score, "last_submitted_at": datetime.now(timezone.utc).isoformat()}}
-    )
-    await db.learning_paths.update_one(
-        {"id": payload.path_id, "user_id": user["id"]}, {"$set": {"quiz_score": score}}
-    )
+    await db.quizzes.update_one({"id": quiz["id"]},
+        {"$set": {"last_score": score, "last_submitted_at": datetime.now(timezone.utc).isoformat()}})
+    await db.learning_paths.update_one({"id": payload.path_id, "user_id": user["id"]},
+        {"$set": {"quiz_score": score, "last_activity_at": datetime.now(timezone.utc).isoformat()}})
     return {"score": score, "correct": correct_count, "total": len(questions), "results": results}
 
 
-# -------- Misc --------
+# ==========================================================
+# PROJECT SOLUTION ROUTES
+# ==========================================================
+SYS_SOLUTION = """You are an expert tutor creating a complete, step-by-step SOLUTION for a learning project.
+Return STRICT JSON only:
+{
+  "overview": "1-2 sentence solution summary",
+  "prerequisites": ["..."],
+  "setup": ["..."],
+  "steps": [
+     {"title":"Step title","explanation":"detailed clear explanation 2-4 sentences","code":"OPTIONAL code snippet or empty string","tip":"OPTIONAL practical tip or empty string"}
+  ],
+  "verification": ["How to confirm the project works"],
+  "extensions": ["Optional enhancements to take it further"]
+}
+Output ONLY JSON. Be precise, complete, and beginner-friendly. 6-12 steps with real code where applicable.
+"""
+
+
+@api_router.post("/projects/solution")
+async def generate_project_solution(payload: ProjectSolutionIn, user: dict = Depends(get_current_user)):
+    p = await db.learning_paths.find_one({"id": payload.path_id, "user_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Path not found")
+    projects = (p.get("content") or {}).get("projects") or []
+    if payload.project_index < 0 or payload.project_index >= len(projects):
+        raise HTTPException(400, "Invalid project index")
+
+    cache = p.get("project_solutions") or {}
+    key = str(payload.project_index)
+    if key in cache:
+        return cache[key]
+
+    proj = projects[payload.project_index]
+    provider, model_id = model_for(payload.model)
+    chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=f"sol-{uuid.uuid4()}", system_message=SYS_SOLUTION).with_model(provider, model_id)
+    prompt = (f"PROJECT TITLE: {proj.get('title')}\n"
+              f"DESCRIPTION: {proj.get('description')}\n"
+              f"FEATURES: {', '.join(proj.get('features', []))}\n"
+              f"TOOLS: {', '.join(proj.get('tools', []))}\n"
+              f"TOPIC CONTEXT: {p['topic']} ({p['level']})\n"
+              "Write the complete solution JSON now.")
+    try:
+        raw = await chat.send_message(UserMessage(text=prompt))
+        sol = extract_json(raw)
+    except Exception as e:
+        logger.exception("Solution generation failed")
+        raise HTTPException(502, f"Generation failed: {e}")
+
+    await db.learning_paths.update_one(
+        {"id": payload.path_id, "user_id": user["id"]},
+        {"$set": {f"project_solutions.{key}": sol}},
+    )
+    return sol
+
+
+# ==========================================================
+# VIDEO / SLIDE GENERATION ROUTES
+# ==========================================================
+@api_router.post("/paths/{path_id}/video/generate")
+async def generate_video(path_id: str, payload: VideoGenIn, user: dict = Depends(get_current_user)):
+    p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Path not found")
+
+    if p.get("video_slides"):
+        return {"slides": p["video_slides"]}
+
+    voice = payload.voice if payload.voice in OpenAITextToSpeech.VOICES else "alloy"
+    modules = (p.get("content") or {}).get("modules") or []
+    topic = p["topic"]
+
+    img_gen = GeminiImageGeneration(api_key=EMERGENT_LLM_KEY)
+    tts = OpenAITextToSpeech(api_key=EMERGENT_LLM_KEY)
+
+    slides = []
+    for mi, m in enumerate(modules[:6]):  # cap at 6 to keep generation fast & cheap
+        title = m.get("title", f"Module {mi+1}")
+        summary = m.get("summary", "")
+        # Narration text
+        lessons_text = "  ".join([f"{ls.get('title','')}: {ls.get('explanation','')}" for ls in (m.get("lessons") or [])[:3]])
+        narration = f"Module {mi+1}: {title}. {summary} {lessons_text}"[:3800]
+
+        # Image prompt
+        img_prompt = (
+            f"Educational slide illustration for the topic '{topic}'. Module '{title}'. "
+            f"Style: soft pastel colors, neo-brutalist composition with thick black outlines and a friendly geometric feel. "
+            f"Include abstract icons relating to: {summary}. No text labels."
+        )
+        # Generate image
+        try:
+            imgs = await img_gen.generate_images(prompt=img_prompt, model="imagen-3.0-generate-002", number_of_images=1)
+            img_bytes = imgs[0] if imgs else None
+        except Exception as e:
+            logger.warning("Image gen failed for slide %s: %s", mi, e)
+            img_bytes = None
+
+        img_filename = None
+        if img_bytes:
+            img_filename = f"{uuid.uuid4()}.png"
+            with open(MEDIA_ROOT / "images" / img_filename, "wb") as f:
+                f.write(img_bytes)
+
+        # Generate narration audio
+        audio_filename = None
+        try:
+            audio_bytes = await tts.generate_speech(text=narration, model="tts-1", voice=voice, response_format="mp3")
+            audio_filename = f"{uuid.uuid4()}.mp3"
+            with open(MEDIA_ROOT / "audio" / audio_filename, "wb") as f:
+                f.write(audio_bytes)
+        except Exception as e:
+            logger.warning("TTS failed for slide %s: %s", mi, e)
+
+        slides.append({
+            "index": mi,
+            "title": title,
+            "summary": summary,
+            "narration": narration,
+            "image_url": f"/api/media/images/{img_filename}" if img_filename else None,
+            "audio_url": f"/api/media/audio/{audio_filename}" if audio_filename else None,
+        })
+
+    await db.learning_paths.update_one(
+        {"id": path_id, "user_id": user["id"]},
+        {"$set": {"video_slides": slides, "video_voice": voice}},
+    )
+    return {"slides": slides}
+
+
+@api_router.get("/paths/{path_id}/video")
+async def get_video(path_id: str, user: dict = Depends(get_current_user)):
+    p = await db.learning_paths.find_one({"id": path_id, "user_id": user["id"]}, {"_id": 0, "video_slides": 1})
+    if not p:
+        raise HTTPException(404, "Path not found")
+    return {"slides": p.get("video_slides") or []}
+
+
+# Serve media files (images / audio)
+@api_router.get("/media/{kind}/{filename}")
+async def serve_media(kind: str, filename: str):
+    if kind not in ("images", "audio"):
+        raise HTTPException(404, "Not found")
+    # strip any path traversal
+    fname = Path(filename).name
+    fp = MEDIA_ROOT / kind / fname
+    if not fp.exists():
+        raise HTTPException(404, "File not found")
+    media_type = "image/png" if kind == "images" else "audio/mpeg"
+    return FileResponse(str(fp), media_type=media_type)
+
+
+# ==========================================================
+# CHATBOT (text + voice)
+# ==========================================================
+SYS_CHAT = """You are LearnArchitect's friendly in-app learning assistant.
+You help users with:
+- Clarifying concepts in their current learning path
+- Project guidance and debugging
+- Study tips, study plans, and motivation
+- Quick technical answers
+
+Style: friendly mentor, concise (2-6 sentences), plain text (no markdown headers).
+If a user references a specific path/topic, tailor the answer to that context.
+"""
+
+
+@api_router.post("/chat")
+async def chat(payload: ChatIn, user: dict = Depends(get_current_user)):
+    session_id = payload.session_id or f"u-{user['id']}-{uuid.uuid4()}"
+
+    # Build context if path_id provided
+    context = ""
+    if payload.path_id:
+        p = await db.learning_paths.find_one({"id": payload.path_id, "user_id": user["id"]}, {"_id": 0, "topic": 1, "level": 1})
+        if p:
+            context = f"\n[User's current learning path: {p['topic']} — {p['level']} level]\n"
+
+    chat_obj = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=session_id,
+        system_message=SYS_CHAT + context,
+    ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+
+    try:
+        response = await chat_obj.send_message(UserMessage(text=payload.message))
+    except Exception as e:
+        logger.exception("Chat failed")
+        raise HTTPException(502, f"Chat failed: {e}")
+
+    # Store turn for history
+    await db.chat_messages.insert_one({
+        "id": str(uuid.uuid4()), "user_id": user["id"], "session_id": session_id,
+        "user_message": payload.message, "assistant_message": response,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"reply": response, "session_id": session_id}
+
+
+@api_router.get("/chat/history")
+async def chat_history(session_id: str, user: dict = Depends(get_current_user)):
+    cursor = db.chat_messages.find({"user_id": user["id"], "session_id": session_id}, {"_id": 0}).sort("created_at", 1)
+    items = await cursor.to_list(200)
+    return items
+
+
+@api_router.post("/chat/voice/transcribe")
+async def voice_transcribe(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    if not (file.content_type or "").startswith("audio/"):
+        raise HTTPException(400, "Audio file required")
+    raw = await file.read()
+    if len(raw) == 0:
+        raise HTTPException(400, "Empty audio")
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(413, "Audio too large (max 25 MB)")
+
+    # Determine extension
+    ext = "webm"
+    fname = (file.filename or "").lower()
+    for e in ("webm", "mp3", "wav", "mp4", "m4a", "mpga", "mpeg"):
+        if fname.endswith(f".{e}"):
+            ext = e
+            break
+        if e in (file.content_type or "").lower():
+            ext = e
+            break
+
+    tmp_path = Path(tempfile.gettempdir()) / f"voice-{uuid.uuid4()}.{ext}"
+    tmp_path.write_bytes(raw)
+    try:
+        stt = OpenAISpeechToText(api_key=EMERGENT_LLM_KEY)
+        result = await stt.transcribe(file=str(tmp_path), model="whisper-1", response_format="json")
+        # litellm transcription returns object with .text
+        text = getattr(result, "text", None) or (result.get("text") if isinstance(result, dict) else str(result))
+        return {"text": text or ""}
+    except Exception as e:
+        logger.exception("Transcribe failed")
+        raise HTTPException(502, f"Transcription failed: {e}")
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+@api_router.post("/chat/voice/speak")
+async def voice_speak(body: Dict[str, Any], user: dict = Depends(get_current_user)):
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "text required")
+    voice = body.get("voice") or user.get("voice_pref") or "alloy"
+    if voice not in OpenAITextToSpeech.VOICES:
+        voice = "alloy"
+    try:
+        tts = OpenAITextToSpeech(api_key=EMERGENT_LLM_KEY)
+        audio_b64 = await tts.generate_speech_base64(text=text[:4096], model="tts-1", voice=voice, response_format="mp3")
+        return {"audio_base64": audio_b64, "mime": "audio/mpeg"}
+    except Exception as e:
+        logger.exception("TTS failed")
+        raise HTTPException(502, f"TTS failed: {e}")
+
+
+# ==========================================================
+# PAYMENTS — Stripe Checkout
+# ==========================================================
+@api_router.get("/plans")
+async def plans():
+    return list(PLANS.values())
+
+
+@api_router.post("/payments/checkout")
+async def create_checkout(payload: CheckoutIn, request: Request, user: dict = Depends(get_current_user)):
+    if payload.plan not in ("basic", "standard"):
+        raise HTTPException(400, "Plan not purchasable via checkout")
+    plan = PLANS[payload.plan]
+    amount = float(plan["stripe_amount"])
+
+    host_url = str(request.base_url)
+    webhook_url = f"{host_url.rstrip('/')}/api/webhook/stripe"
+    stripe = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+
+    origin = payload.origin.rstrip("/")
+    success_url = f"{origin}/checkout/success?session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{origin}/pricing"
+
+    req = CheckoutSessionRequest(
+        amount=amount, currency="usd",
+        success_url=success_url, cancel_url=cancel_url,
+        metadata={"user_id": user["id"], "plan": payload.plan, "credits": str(plan["credits"])},
+    )
+    try:
+        session: CheckoutSessionResponse = await stripe.create_checkout_session(req)
+    except Exception as e:
+        logger.exception("Stripe checkout creation failed")
+        raise HTTPException(502, f"Checkout failed: {e}")
+
+    await db.payment_transactions.insert_one({
+        "id": str(uuid.uuid4()),
+        "session_id": session.session_id,
+        "user_id": user["id"], "user_email": user["email"],
+        "plan": payload.plan, "amount": amount, "currency": "usd",
+        "payment_status": "initiated",
+        "credits_added": False,
+        "metadata": {"plan": payload.plan, "credits": plan["credits"]},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"url": session.url, "session_id": session.session_id}
+
+
+@api_router.get("/payments/status/{session_id}")
+async def payment_status(session_id: str, request: Request, user: dict = Depends(get_current_user)):
+    tx = await db.payment_transactions.find_one({"session_id": session_id, "user_id": user["id"]}, {"_id": 0})
+    if not tx:
+        raise HTTPException(404, "Transaction not found")
+
+    host_url = str(request.base_url)
+    webhook_url = f"{host_url.rstrip('/')}/api/webhook/stripe"
+    stripe = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+    try:
+        status: CheckoutStatusResponse = await stripe.get_checkout_status(session_id)
+    except Exception as e:
+        logger.exception("Stripe status check failed")
+        raise HTTPException(502, f"Status check failed: {e}")
+
+    # Update transaction
+    await db.payment_transactions.update_one(
+        {"session_id": session_id},
+        {"$set": {"payment_status": status.payment_status, "stripe_status": status.status,
+                  "updated_at": datetime.now(timezone.utc).isoformat()}},
+    )
+
+    # If paid and not yet credited, add credits (idempotent)
+    if status.payment_status == "paid" and not tx.get("credits_added", False):
+        plan = PLANS[tx["plan"]]
+        await db.users.update_one(
+            {"id": tx["user_id"]},
+            {"$set": {"plan": plan["id"]}, "$inc": {"path_credits": plan["credits"]}},
+        )
+        await db.payment_transactions.update_one(
+            {"session_id": session_id}, {"$set": {"credits_added": True}}
+        )
+        # Receipt email
+        u = await db.users.find_one({"id": tx["user_id"]})
+        origin = request.headers.get("origin") or request.headers.get("referer", "").rstrip("/")
+        if origin and "/checkout" in origin:
+            origin = origin.split("/checkout")[0]
+        if u:
+            asyncio.create_task(emails_svc.send_purchase_receipt(
+                u["email"], u["name"], plan["label"], plan["credits"], tx["amount"], origin or "",
+            ))
+
+    return {"payment_status": status.payment_status, "status": status.status,
+            "amount_total": status.amount_total, "currency": status.currency,
+            "credits_added": status.payment_status == "paid"}
+
+
+@api_router.post("/webhook/stripe")
+async def stripe_webhook(request: Request):
+    body = await request.body()
+    sig = request.headers.get("Stripe-Signature", "")
+    host_url = str(request.base_url)
+    stripe = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=f"{host_url.rstrip('/')}/api/webhook/stripe")
+    try:
+        ev = await stripe.handle_webhook(body, sig)
+    except Exception as e:
+        logger.warning("Webhook parse failed: %s", e)
+        return {"received": False}
+
+    if ev.event_type in ("checkout.session.completed", "payment_intent.succeeded") and ev.session_id:
+        tx = await db.payment_transactions.find_one({"session_id": ev.session_id})
+        if tx and not tx.get("credits_added", False) and ev.payment_status == "paid":
+            plan = PLANS.get(tx["plan"])
+            if plan:
+                await db.users.update_one(
+                    {"id": tx["user_id"]},
+                    {"$set": {"plan": plan["id"]}, "$inc": {"path_credits": plan["credits"]}},
+                )
+                await db.payment_transactions.update_one(
+                    {"session_id": ev.session_id},
+                    {"$set": {"credits_added": True, "payment_status": "paid"}},
+                )
+    return {"received": True}
+
+
+@api_router.post("/premium/contact")
+async def premium_contact(payload: PremiumContactIn, user: dict = Depends(get_current_user)):
+    await emails_svc.send_premium_contact(user["name"], user["email"], payload.message)
+    await db.premium_inquiries.insert_one({
+        "id": str(uuid.uuid4()), "user_id": user["id"], "name": user["name"],
+        "email": user["email"], "message": payload.message,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"ok": True}
+
+
+# ==========================================================
+# MISC
+# ==========================================================
 @api_router.get("/")
 async def root():
-    return {"message": "AI Learning Architect API"}
+    return {"message": "LearnArchitect API", "version": APP_VERSION}
 
 
 @api_router.get("/models")
@@ -482,6 +859,52 @@ async def list_models():
         {"id": "claude-sonnet-4.5", "label": "Claude Sonnet 4.5", "provider": "Anthropic"},
         {"id": "gemini-3-pro", "label": "Gemini 3 Pro", "provider": "Google"},
     ]
+
+
+@api_router.get("/config/voices")
+async def list_voices():
+    return [{"id": v, "label": v.capitalize()} for v in OpenAITextToSpeech.VOICES]
+
+
+# ==========================================================
+# Scheduler (reminders + weekly summary)
+# ==========================================================
+async def _send_pending_reminders():
+    """Daily: for users with unfinished paths and no activity in 24h+, send a reminder (max 1 per path per 3 days)."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    cooldown = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+    cursor = db.learning_paths.find({"last_activity_at": {"$lt": cutoff}}, {"_id": 0})
+    async for p in cursor:
+        modules = (p.get("content") or {}).get("modules") or []
+        total = sum(len(m.get("lessons", []) or []) for m in modules)
+        done = len(p.get("completed_lessons") or [])
+        if done >= total or total == 0:
+            continue
+        last_reminded = p.get("last_reminded_at")
+        if last_reminded and last_reminded > cooldown:
+            continue
+        u = await db.users.find_one({"id": p["user_id"]})
+        if not u:
+            continue
+        try:
+            await emails_svc.send_pending_reminder(u["email"], u["name"], p["topic"], p["id"], "", total - done)
+            await db.learning_paths.update_one({"id": p["id"]}, {"$set": {"last_reminded_at": datetime.now(timezone.utc).isoformat()}})
+        except Exception as e:
+            logger.warning("Reminder failed for %s: %s", u.get("email"), e)
+
+
+async def _send_weekly_summaries():
+    """Weekly: send each user a summary of their learning."""
+    cursor = db.users.find({})
+    async for u in cursor:
+        paths = await db.learning_paths.find({"user_id": u["id"]}, {"_id": 0, "completed_lessons": 1}).to_list(500)
+        if not paths:
+            continue
+        total_done = sum(len(p.get("completed_lessons") or []) for p in paths)
+        try:
+            await emails_svc.send_weekly_summary(u["email"], u.get("name", "learner"), len(paths), total_done, "")
+        except Exception as e:
+            logger.warning("Weekly summary failed for %s: %s", u.get("email"), e)
 
 
 # Include router & CORS
@@ -495,30 +918,56 @@ app.add_middleware(
 )
 
 
+_scheduler = None
+
+
 @app.on_event("startup")
 async def on_startup():
+    global _scheduler
     await db.users.create_index("email", unique=True)
     await db.learning_paths.create_index([("user_id", 1), ("created_at", -1)])
     await db.quizzes.create_index([("path_id", 1), ("user_id", 1)])
+    await db.payment_transactions.create_index("session_id", unique=True)
+    await db.chat_messages.create_index([("user_id", 1), ("session_id", 1), ("created_at", 1)])
+
     # Seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@learn.ai").lower()
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
     existing = await db.users.find_one({"email": admin_email})
     if not existing:
         await db.users.insert_one({
-            "id": str(uuid.uuid4()),
-            "email": admin_email,
-            "name": "Admin",
-            "password_hash": hash_password(admin_password),
-            "role": "admin",
+            "id": str(uuid.uuid4()), "email": admin_email, "name": "Admin",
+            "password_hash": hash_password(admin_password), "role": "admin",
+            "plan": "premium", "path_credits": 999, "voice_pref": "alloy",
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
     elif not verify_password(admin_password, existing["password_hash"]):
-        await db.users.update_one(
-            {"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}}
-        )
+        await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}})
+
+    # Migrate existing users without plan/credits
+    await db.users.update_many({"plan": {"$exists": False}}, {"$set": {"plan": "free", "path_credits": 1, "voice_pref": "alloy"}})
+
+    # Start scheduler
+    try:
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        from apscheduler.triggers.cron import CronTrigger
+        _scheduler = AsyncIOScheduler(timezone="UTC")
+        # Daily reminders at 09:00 UTC
+        _scheduler.add_job(_send_pending_reminders, CronTrigger(hour=9, minute=0))
+        # Weekly summary on Monday at 09:30 UTC
+        _scheduler.add_job(_send_weekly_summaries, CronTrigger(day_of_week="mon", hour=9, minute=30))
+        _scheduler.start()
+        logger.info("Scheduler started.")
+    except Exception as e:
+        logger.warning("Scheduler not started: %s", e)
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    client.close()
+    global _scheduler
+    if _scheduler:
+        try:
+            _scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+    mongo_client.close()
