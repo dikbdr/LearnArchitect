@@ -4,6 +4,7 @@ import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
 import VideoPlayer from "@/components/VideoPlayer";
 import ProjectSolutionModal from "@/components/ProjectSolutionModal";
+import MockQuestions from "@/components/MockQuestions";
 import api from "@/lib/api";
 import { toast } from "sonner";
 import {
