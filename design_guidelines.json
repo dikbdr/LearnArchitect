@@ -1,0 +1,129 @@
+{
+  "theme": "light",
+  "archetype": "3 (Pastel & Soft) + Neo-Brutalist Twist",
+  "domain": "Education / AI Learning SaaS",
+  "rationale": "Learning apps need to be approachable and engaging. By combining soft pastel colors (Butter yellow, Pale Mint, Soft Lavender) with the hard structural edges of Neo-Brutalism (thick borders, harsh shadows), the platform feels less like a sterile enterprise tool and more like an interactive, tactile workbook. It reduces cognitive load while remaining highly legible and stylish for 2026.",
+  "typography": {
+    "fonts": {
+      "headings": "Cabinet Grotesk",
+      "body": "Satoshi",
+      "monospace": "JetBrains Mono"
+    },
+    "rules": {
+      "headings": "Bold to Black weights, tracking-tight, uppercase overlines with tracking-[0.2em].",
+      "body": "Regular to Medium, leading-relaxed for comfortable reading.",
+      "scales": {
+        "h1": "text-4xl sm:text-5xl lg:text-6xl tracking-tighter font-black",
+        "h2": "text-2xl sm:text-3xl lg:text-4xl tracking-tight font-bold",
+        "h3": "text-xl sm:text-2xl font-bold",
+        "body": "text-base leading-relaxed text-gray-800",
+        "labels": "text-xs font-bold uppercase tracking-widest text-gray-900"
+      },
+      "anti_patterns": "Do not use Inter, Roboto, or Open Sans for headings. Never center-align blocks of learning text. Never exceed text-6xl for hero."
+    }
+  },
+  "colors": {
+    "background": {
+      "primary": "#F6F5F2",
+      "secondary": "#FFFFFF"
+    },
+    "text": {
+      "primary": "#1A1A1A",
+      "secondary": "#4A4A4A",
+      "inverse": "#FFFFFF"
+    },
+    "brand_accents": {
+      "butter_yellow": "#FFD859",
+      "pale_mint": "#A8E6CF",
+      "soft_lavender": "#DCD3FF",
+      "peach": "#FFD3B6"
+    },
+    "ui_elements": {
+      "borders": "#1A1A1A",
+      "shadows": "#1A1A1A",
+      "success": "#A8E6CF",
+      "warning": "#FFD859",
+      "error": "#FF8C94"
+    },
+    "rules": {
+      "contrast": "Minimum 4.5:1 ratio for normal text. Use APCA contrast validation.",
+      "hover": "Explicitly set hover text color. Hover backgrounds should be lighter or distinct hue shifts.",
+      "tints": "Never use pure #000000; use #1A1A1A (Deep Charcoal) for softer brutalism."
+    }
+  },
+  "spacing_and_layout": {
+    "scale": "Tailwind scale with generous padding (p-6, p-8, p-12).",
+    "bento_grid": {
+      "marketing": "Asymmetrical tetris grid. grid-cols-1 md:grid-cols-12 gap-8. Mix spans (col-span-8, col-span-4).",
+      "dashboard": "Control room grid. grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-6. Every pixel utilized, h-full on children."
+    },
+    "rules": {
+      "containers": "All containers with borders MUST have p-6 or p-8 to prevent text collision.",
+      "images": "max-h-[80vh] on mobile.",
+      "alignment": "Optical over geometric. Default to left-alignment for dense content."
+    }
+  },
+  "surfaces_and_micro_themes": {
+    "neo_brutalism": {
+      "background": "Flat, untextured background for cards (usually #FFFFFF or pastel accent).",
+      "border": "2px solid #1A1A1A on all interactive cards, inputs, and buttons.",
+      "shadow": "Hard shadow: shadow-[4px_4px_0px_#1A1A1A].",
+      "hover_state": "Translate elements slightly (e.g., -translate-x-1 -translate-y-1) and increase shadow to shadow-[6px_6px_0px_#1A1A1A] on hover.",
+      "radius": "Minimal. rounded-md or rounded-none. No pill shapes except for tags."
+    },
+    "navigation": {
+      "header": "Solid background (#F6F5F2) with a 2px hard bottom border. Never fully transparent.",
+      "footer": "Massive spacing (py-20). Dark mode contrast (bg-gray-900 text-white) to signal end of page."
+    }
+  },
+  "components": {
+    "cards": "Shadcn Cards modified. Strip default shadow/border. Apply neo_brutalism surface classes.",
+    "buttons": "Shadcn Button heavily customized. Primary uses #FFD859 bg, 2px border, hard shadow. Font-bold. Hover increases shadow.",
+    "inputs": "Shadcn Input. 2px border. focus:ring-0 focus:border-black focus:shadow-[4px_4px_0px_#1A1A1A].",
+    "tables": "Shadcn Table. Visible grid lines (border-collapse, border-black). No alternating row colors, just crisp lines.",
+    "progress": "Thick stroke (8px+), border-black wrapping, bright pastel fill.",
+    "testing": "All interactive and key informational elements MUST include a data-testid attribute in kebab-case (e.g., data-testid='generate-path-button')."
+  },
+  "motion": {
+    "hover": "Snappy, spring-like hover states using Framer Motion or quick CSS transitions (transition-transform duration-200).",
+    "entrance": "Staggered fade-up for bento grid items and learning path steps.",
+    "accessibility": "Respect prefers-reduced-motion."
+  },
+  "media": {
+    "icons": "phosphor-icons/react (Duotone or Bold weight) for a punchy, readable look matching brutalism.",
+    "image_urls": {
+      "hero_3d": {
+        "url": "https://static.prod-images.emergentagent.com/jobs/365233e2-b75f-430e-af7b-40f73d2db848/images/c031903c309eb9af2a2d3691f51e6b4096d188a6b7e198bd94a50bac3c8923c2.png",
+        "description": "3D render of a floating, playful academic trophy and books in soft pastel colors with neo-brutalist sharp shadows",
+        "category": "hero_visual",
+        "placement": "Landing page hero section right side / background accent"
+      },
+      "study_workspace_1": {
+        "url": "https://images.unsplash.com/photo-1721714933699-1a7650a79754?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2NzB8MHwxfHNlYXJjaHwyfHxzdHVkeSUyMHdvcmtzcGFjZSUyMHNvZnQlMjBsaWdodGluZ3xlbnwwfHx8fDE3Nzk4NzMyMTR8MA&ixlib=rb-4.1.0&q=85",
+        "description": "A desktop computer sitting on top of a desk",
+        "category": "bento_visual",
+        "placement": "Inside a bento grid box on the marketing page to show the 'workspace' feel"
+      },
+      "abstract_shapes_1": {
+        "url": "https://images.unsplash.com/photo-1710244182004-1c708b3f146d?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzNTl8MHwxfHNlYXJjaHwzfHxhYnN0cmFjdCUyMDNkJTIwc2hhcGVzJTIwcGFzdGVsfGVufDB8fHx8MTc3OTg3MzIxNHww&ixlib=rb-4.1.0&q=85",
+        "description": "a yellow ball and a pink object on a blue background",
+        "category": "abstract_background",
+        "placement": "Dashboard empty state background or auth page side panel"
+      },
+      "abstract_shapes_2": {
+        "url": "https://images.pexels.com/photos/13180245/pexels-photo-13180245.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Abstract 3D shapes with a smooth pastel finish",
+        "category": "card_header",
+        "placement": "Background decoration for the 'Advanced' path card or level selection"
+      }
+    }
+  },
+  "instructions_to_main_agent": {
+    "setup": "Install @phosphor-icons/react, framer-motion, lucide-react. Use pure HTML+Tailwind for the landing page layout and customized Shadcn components for complex interactions.",
+    "dashboard_layout": "Use the bento grid (control room) pattern. Sidebar for navigation. Top left dominant metric (Learning Progress).",
+    "learning_path_ui": "Present the generated path as a vertical timeline or stacked cards with thick borders. Use the pastel colors to differentiate Basic, Intermediate, and Advanced sections.",
+    "testing_requirement": "YOU MUST ADD data-testid to all form inputs, buttons, navigation links, and dynamic content cards.",
+    "form_handling": "Do not use native inputs. Use heavily customized Shadcn Input/Select with neo-brutalist styling.",
+    "animations": "Ensure grid layouts are not broken by framer-motion wrappers. Apply transition transforms to cards on hover."
+  }
+}
